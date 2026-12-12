@@ -105,7 +105,7 @@ jobs:
           curl -s -X POST \
             "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
             --data-urlencode "chat_id=${{ github.event.inputs.chat_id }}" \
-            --data-urlencode "text=✅ Video comprimido con éxito: ${{ steps.upload.outputs.link }}.mp4"
+            --data-urlencode "text=✅ Video comprimido con éxito: ${{ steps.upload.outputs.link }}.mkv"
 
       - name: Notify Telegram (failure)
         if: failure()
