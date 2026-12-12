@@ -62,28 +62,28 @@ jobs:
           set -e
           ffmpeg -y -i "${{ steps.download.outputs.input_file }}" \
             -map 0:v:0 -map 0:a \
-            -c:v libx264 -crf 32 -preset slow \
+            -crf 32 -preset slow \
             -vf "fps=24,scale=-2:${{ github.event.inputs.scale }}" \
-            -c:a aac -ac 2 -b:a 32k \
-            output.mp4
+            -b:a 32k \
+            output.mkv
 
-          ls -lh output.mp4
+          ls -lh output.mkv
 
       - name: Upload to EasySend
         id: upload
         run: |
           set -e
 
-          if [ ! -s output.mp4 ]; then
-            echo "❌ output.mp4 no existe o está vacío"
+          if [ ! -s output.mkv ]; then
+            echo "❌ output.mkv no existe o está vacío"
             exit 1
           fi
 
-          echo "📦 Tamaño: $(du -h output.mp4 | cut -f1)"
+          echo "📦 Tamaño: $(du -h output.mkv | cut -f1)"
 
           RESPONSE=$(curl -s --http1.1 --retry 3 --retry-all-errors --retry-delay 5 \
             --max-time 600 -X POST \
-            -F "files[]=@output.mp4" \
+            -F "files[]=@output.mkv" \
             https://easysend.co/api/v1/upload)
 
           echo "Respuesta: $RESPONSE"
