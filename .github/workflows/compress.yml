@@ -62,6 +62,7 @@ jobs:
           set -e
           ffmpeg -y -i "${{ steps.download.outputs.input_file }}" \
             -map 0:v:0 -map 0:a \
+            -c:a libopus \
             -crf 32 -preset slow \
             -vf "fps=24,scale=-2:${{ github.event.inputs.scale }}" \
             -b:a 32k \
