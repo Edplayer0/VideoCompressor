@@ -46,7 +46,7 @@ jobs:
               --no-playlist \
               --cookies cookies.txt \
               -f "bv*[height<=480][fps<=30][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480][fps<=30]+ba/b[height<=480]/bv*+ba/b" \
-              --merge-output-format mp4
+              --merge-output-format mp4 \
               -o "input.%(ext)s" \
             "$URL"
           fi
