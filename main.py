@@ -60,8 +60,15 @@ def get_plans_message():
     return db_manager.get_setting("plans_message") or DEFAULT_PLANS_MESSAGE
 
 
+PROGRESS_HEADER = "📊 Estado de la compresión"
+
+
+def status_text(body):
+    return f"{PROGRESS_HEADER}\n\n{body}"
+
+
 def progress_text(download="⏳", process="⏳", upload="⏳"):
-    return (
+    return status_text(
         f"{download} Descargando...\n"
         f"{process} Procesando...\n"
         f"{upload} Subiendo..."
@@ -69,7 +76,7 @@ def progress_text(download="⏳", process="⏳", upload="⏳"):
 
 
 def queue_text(position):
-    return (
+    return status_text(
         f"🕒 En cola (posición {position})...\n"
         "⏳ Descargando...\n"
         "⏳ Procesando...\n"
@@ -643,7 +650,7 @@ def dispatch_next_job(chat_id):
             edit_message(
                 chat_id,
                 job["message_id"],
-                "❌ No pude iniciar la compresión. Inténtalo más tarde.",
+                status_text("❌ No pude iniciar la compresión. Inténtalo más tarde."),
             )
 
 
@@ -731,7 +738,7 @@ def process_jobs():
                                 edit_message(
                                     job["chat_id"],
                                     job["message_id"],
-                                    "❌ La compresión fue cancelada.",
+                                    status_text("❌ La compresión fue cancelada."),
                                 )
                         finished_chats.add(job["chat_id"])
                     continue
@@ -753,7 +760,7 @@ def process_jobs():
                         edit_message(
                             job["chat_id"],
                             job["message_id"],
-                            "❌ No se encontró el workflow de compresión.",
+                            status_text("❌ No se encontró el workflow de compresión."),
                         )
                     finished_chats.add(job["chat_id"])
 

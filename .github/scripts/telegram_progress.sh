@@ -10,7 +10,9 @@ if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" || -z "${TELEGR
   exit 0
 fi
 
-TEXT="${DOWNLOAD_STATUS} Descargando...
+TEXT="📊 Estado de la compresión
+
+${DOWNLOAD_STATUS} Descargando...
 ${PROCESS_STATUS} Procesando...
 ${UPLOAD_STATUS} Subiendo..."
 
