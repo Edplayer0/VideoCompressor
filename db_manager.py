@@ -91,6 +91,21 @@ class DatabaseManager:
         finally:
             cursor.close()
 
+    def get_user(self, chat_id: int):
+        return self._get_user(chat_id)
+
+    def delete_user(self, chat_id: int) -> bool:
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "DELETE FROM users WHERE chat_id = ? AND role = 'user'",
+                (chat_id,),
+            )
+            self.conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            cursor.close()
+
     def verify_id(self, chat_id: str) -> bool:
         cursor = self.conn.cursor()
         try:
@@ -441,6 +456,27 @@ class DatabaseManager:
                 (github_run_id, job_id),
             )
             self.conn.commit()
+        finally:
+            cursor.close()
+
+    def cancel_queued_jobs_for_chat(self, chat_id: int):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT {self.JOB_SELECT} FROM jobs "
+                "WHERE chat_id = ? AND status = 'queued' ORDER BY id",
+                (chat_id,),
+            )
+            jobs = [self._job_from_row(row) for row in cursor.fetchall()]
+            if jobs:
+                cursor.execute(
+                    "UPDATE jobs SET status = 'cancelled', "
+                    "finished_at = datetime('now'), error = 'user kicked' "
+                    "WHERE chat_id = ? AND status = 'queued'",
+                    (chat_id,),
+                )
+                self.conn.commit()
+            return jobs
         finally:
             cursor.close()
 

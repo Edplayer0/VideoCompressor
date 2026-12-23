@@ -12,7 +12,7 @@ The compression does not run on the bot host: the bot is just the interface and 
 - 🎚️ Compression level chosen from an inline keyboard: **ULTRA (144p), HIGH (240p), MEDIUM (360p), LOW (480p)**.
 - 💬 Optional subtitle choice after the level: **Sin subtítulos**, **Soft** (MKV subtitle tracks; Spanish + English), **Incrustados** (burned in; Spanish preferred, English fallback) or **Manual (.srt)** (send a `.srt` file from Telegram and choose soft or burned). If no subtitles are found, compression continues without them and the user is notified.
 - 🔐 Access control through a SQLite allow-list (`users.db`).
-- 👥 Admin-only `/add` and `/admin` commands to authorize users by `@username` (after they start the bot) or by numeric `chat_id`. `/add @username <days>` / `/add <chat_id> <days>` sets or extends a subscription; `/admin` grants a permanent admin role. Expired users are blocked automatically and notified, and the bot checks for expired plans every 2 hours.
+- 👥 Admin-only `/add`, `/admin`, and `/kick` commands to authorize, promote, or remove users by `@username` (after they start the bot) or by numeric `chat_id`. `/add @username <days>` / `/add <chat_id> <days>` sets or extends a subscription; `/admin` grants a permanent admin role; `/kick` removes a regular user and revokes their access immediately. Expired users are blocked automatically and notified, and the bot checks for expired plans every 2 hours.
 - ✏️ Admins can edit the plan message with `/editarplanes` (interactive or inline) and restore the default with `/resetplanes`; the message is stored in the `settings` table.
 - 🗂️ Persistent FIFO queue in SQLite: each user can have one active compression at a time, while different users can compress in parallel. Additional videos from the same user wait in order and start automatically when the current one finishes. If a plan expires while videos are queued, those queued jobs still run.
 - ☁️ Compression runs on GitHub Actions (no CPU load on the bot host).
@@ -127,7 +127,7 @@ BRANCH=master
    The console prints `🤖 Bot started. Waiting for messages...`
 
 2. In Telegram, send `/start` to the bot to see the welcome message.
-3. An administrator can authorize users with `/add @username <days>` (the user must have written to the bot first), `/add <chat_id> <days>`, or renew/extend an existing user. Use `/admin @username` or `/admin <chat_id>` to grant a permanent admin role. Authorized users can use `/id` to get their own chat ID, and anyone can use `/planes` to see the available plans. Admins can edit the plans with `/editarplanes <texto>` or `/editarplanes` (interactive) and restore the default with `/resetplanes`.
+3. An administrator can authorize users with `/add @username <days>` (the user must have written to the bot first), `/add <chat_id> <days>`, or renew/extend an existing user. Use `/admin @username` or `/admin <chat_id>` to grant a permanent admin role. Use `/kick @username` or `/kick <chat_id>` to remove a regular user, revoke their access immediately, and cancel their queued jobs (a compression already running is left to finish). Authorized users can use `/id` to get their own chat ID, and anyone can use `/planes` to see the available plans. Admins can edit the plans with `/editarplanes <texto>` or `/editarplanes` (interactive) and restore the default with `/resetplanes`.
 4. Send a link, for example:
 
    ```text
@@ -216,7 +216,7 @@ CREATE TABLE jobs (
 - A user can have only one active job (`dispatching` or `running`) at a time. New videos are stored as `queued` with ascending `id` order per `chat_id`, giving FIFO behavior. Different users can have active jobs in parallel.
 - The bot marks a job `running` after dispatching the workflow and polls `GET /actions/workflows/<workflow>/runs` while active jobs exist. It matches the workflow's top-level `run-name` (`video-job-<job_id>`) to know when the run completes, then dispatches the next queued job.
 - Jobs persist in SQLite across bot restarts. On startup, queued jobs with no active job are dispatched, and active jobs are reconciled with GitHub.
-- Queued jobs are not rechecked against `users.expires_at`: if a plan expires while a video is waiting, that queued job still runs.
+- Queued jobs are not rechecked against `users.expires_at`: if a plan expires while a video is waiting, that queued job still runs. In contrast, `/kick` cancels the user's queued jobs (`status = 'cancelled'`, `error = 'user kicked'`), clears their pending selection and access request, and deletes their row from `users`; any active running job is left to finish.
 
 To authorize a user:
 
@@ -232,9 +232,11 @@ Or, from Telegram as an admin:
 /add 123456789 30
 /admin @username
 /admin 123456789
+/kick @username
+/kick 123456789
 ```
 
-`/add` extends the expiration from the current expiry if the user is still active, or from now if expired. `/admin` adds the user as a permanent admin or promotes an existing user; it can only be used by current admins.
+`/add` extends the expiration from the current expiry if the user is still active, or from now if expired. `/admin` adds the user as a permanent admin or promotes an existing user; it can only be used by current admins. `/kick` is also admin-only, refuses to remove admins, deletes the user's access, notifies them, and cancels their queued compressions.
 
 > 💡 To get your `chat_id` you can use a bot such as [@userinfobot](https://t.me/userinfobot).
 

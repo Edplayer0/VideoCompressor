@@ -354,6 +354,73 @@ def handle_add(chat_id, argument, role="user"):
         )
 
 
+def handle_kick(chat_id, argument):
+    usage = "Uso: /kick @username o /kick <chat_id>"
+    parts = argument.split()
+    if len(parts) != 1:
+        send_message(chat_id, usage)
+        return
+
+    target_ref = parts[0]
+    username = None
+    target_chat_id = None
+
+    if target_ref.startswith("@"):
+        username = normalize_username(target_ref)
+        if not username:
+            send_message(chat_id, f"❌ Formato no válido. {usage}")
+            return
+        existing = db_manager.find_user_by_username(username)
+        if existing is None:
+            send_message(
+                chat_id,
+                f"❌ No encontré a ningún usuario autorizado con @{username}.",
+            )
+            return
+        target_chat_id = existing[0]
+    elif re.fullmatch(r"-?\d+", target_ref):
+        target_chat_id = int(target_ref)
+    else:
+        send_message(chat_id, f"❌ Formato no válido. {usage}")
+        return
+
+    label = f"@{username}" if username else str(target_chat_id)
+    user = db_manager.get_user(target_chat_id)
+    if user is None:
+        send_message(chat_id, f"❌ No encontré al usuario {label}.")
+        return
+
+    if user[1] == "admin":
+        send_message(chat_id, f"⚠️ No puedes expulsar a un administrador ({label}).")
+        return
+
+    if not db_manager.delete_user(target_chat_id):
+        send_message(chat_id, f"❌ No pude expulsar al usuario {label}.")
+        return
+
+    db_manager.delete_access_request(target_chat_id)
+    pending.pop(target_chat_id, None)
+    pending_plan_edits.discard(target_chat_id)
+
+    queued_jobs = db_manager.cancel_queued_jobs_for_chat(target_chat_id)
+    for job in queued_jobs:
+        if job["message_id"] is not None:
+            edit_message(
+                target_chat_id,
+                job["message_id"],
+                status_text("❌ La compresión fue cancelada."),
+            )
+
+    send_message(
+        chat_id,
+        f"✅ Usuario {label} expulsado correctamente (ID: {target_chat_id}).",
+    )
+    send_message(
+        target_chat_id,
+        "🚫 Tu acceso al bot fue revocado por un administrador.",
+    )
+
+
 def handle_manual_subtitle(chat_id, document):
     file_name = (document.get("file_name") or "").lower()
     if not file_name.endswith(".srt"):
@@ -466,6 +533,13 @@ def handle_message(msg):
             return
         role = "admin" if command == "/admin" else "user"
         handle_add(chat_id, argument, role)
+        return
+
+    if command == "/kick":
+        if not db_manager.verify_admin(chat_id):
+            send_message(chat_id, "❌ Solo los administradores pueden usar /kick.")
+            return
+        handle_kick(chat_id, argument)
         return
 
     if msg.get("document") and pending.get(chat_id, {}).get("awaiting_subtitle"):
