@@ -34,6 +34,32 @@ class DatabaseManager:
                     value TEXT NOT NULL
                 )
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    video_url TEXT NOT NULL,
+                    scale TEXT NOT NULL,
+                    subtitles TEXT NOT NULL,
+                    subtitle_file_id TEXT,
+                    message_id INTEGER,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('queued', 'dispatching', 'running', 'done', 'failed', 'cancelled')
+                    ) DEFAULT 'queued',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    dispatched_at TEXT,
+                    finished_at TEXT,
+                    github_run_id INTEGER,
+                    error TEXT
+                )
+            """)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_chat_status "
+                "ON jobs (chat_id, status, id)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status)"
+            )
 
             cursor.execute("PRAGMA table_info(users)")
             columns = {row[1] for row in cursor.fetchall()}
@@ -237,6 +263,202 @@ class DatabaseManager:
             cursor.execute(
                 "UPDATE users SET expiry_notified = 1 WHERE chat_id = ?",
                 (chat_id,),
+            )
+            self.conn.commit()
+        finally:
+            cursor.close()
+
+    JOB_SELECT = (
+        "id, chat_id, video_url, scale, subtitles, subtitle_file_id, message_id, "
+        "status, created_at, dispatched_at, finished_at, github_run_id, error"
+    )
+    JOB_KEYS = (
+        "id",
+        "chat_id",
+        "video_url",
+        "scale",
+        "subtitles",
+        "subtitle_file_id",
+        "message_id",
+        "status",
+        "created_at",
+        "dispatched_at",
+        "finished_at",
+        "github_run_id",
+        "error",
+    )
+
+    @staticmethod
+    def _job_from_row(row):
+        if row is None:
+            return None
+        return dict(zip(DatabaseManager.JOB_KEYS, row))
+
+    def create_job(
+        self,
+        chat_id: int,
+        video_url: str,
+        scale: str,
+        subtitles: str,
+        subtitle_file_id=None,
+        message_id=None,
+    ) -> int:
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "INSERT INTO jobs (chat_id, video_url, scale, subtitles, "
+                "subtitle_file_id, message_id, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'queued')",
+                (chat_id, video_url, scale, subtitles, subtitle_file_id, message_id),
+            )
+            self.conn.commit()
+            return cursor.lastrowid
+        finally:
+            cursor.close()
+
+    def get_job(self, job_id: int):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT {self.JOB_SELECT} FROM jobs WHERE id = ?",
+                (job_id,),
+            )
+            return self._job_from_row(cursor.fetchone())
+        finally:
+            cursor.close()
+
+    def has_active_job_for_chat(self, chat_id: int) -> bool:
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT 1 FROM jobs WHERE chat_id = ? "
+                "AND status IN ('dispatching', 'running') LIMIT 1",
+                (chat_id,),
+            )
+            return cursor.fetchone() is not None
+        finally:
+            cursor.close()
+
+    def get_next_queued_job(self, chat_id: int):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT {self.JOB_SELECT} FROM jobs "
+                "WHERE chat_id = ? AND status = 'queued' "
+                "ORDER BY id LIMIT 1",
+                (chat_id,),
+            )
+            return self._job_from_row(cursor.fetchone())
+        finally:
+            cursor.close()
+
+    def get_queued_jobs_for_chat(self, chat_id: int):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT {self.JOB_SELECT} FROM jobs "
+                "WHERE chat_id = ? AND status = 'queued' ORDER BY id",
+                (chat_id,),
+            )
+            return [self._job_from_row(row) for row in cursor.fetchall()]
+        finally:
+            cursor.close()
+
+    def count_queued_jobs(self, chat_id: int) -> int:
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT COUNT(*) FROM jobs WHERE chat_id = ? AND status = 'queued'",
+                (chat_id,),
+            )
+            return cursor.fetchone()[0]
+        finally:
+            cursor.close()
+
+    def get_chats_with_queued_jobs(self):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT DISTINCT chat_id FROM jobs "
+                "WHERE status = 'queued' ORDER BY chat_id"
+            )
+            return [row[0] for row in cursor.fetchall()]
+        finally:
+            cursor.close()
+
+    def get_active_jobs(self):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT {self.JOB_SELECT} FROM jobs "
+                "WHERE status IN ('dispatching', 'running') ORDER BY id"
+            )
+            return [self._job_from_row(row) for row in cursor.fetchall()]
+        finally:
+            cursor.close()
+
+    def has_active_or_queued_jobs(self) -> bool:
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT 1 FROM jobs "
+                "WHERE status IN ('queued', 'dispatching', 'running') LIMIT 1"
+            )
+            return cursor.fetchone() is not None
+        finally:
+            cursor.close()
+
+    def mark_job_dispatching(self, job_id: int):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE jobs SET status = 'dispatching', "
+                "dispatched_at = datetime('now'), error = NULL WHERE id = ?",
+                (job_id,),
+            )
+            self.conn.commit()
+        finally:
+            cursor.close()
+
+    def mark_job_running(self, job_id: int, github_run_id=None):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE jobs SET status = 'running', "
+                "dispatched_at = COALESCE(dispatched_at, datetime('now')), "
+                "github_run_id = COALESCE(?, github_run_id) WHERE id = ?",
+                (github_run_id, job_id),
+            )
+            self.conn.commit()
+        finally:
+            cursor.close()
+
+    def set_job_github_run_id(self, job_id: int, github_run_id):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE jobs SET github_run_id = ? WHERE id = ?",
+                (github_run_id, job_id),
+            )
+            self.conn.commit()
+        finally:
+            cursor.close()
+
+    def finish_job(
+        self,
+        job_id: int,
+        status: str,
+        error=None,
+        github_run_id=None,
+    ):
+        if status not in ("done", "failed", "cancelled"):
+            raise ValueError("Invalid job status")
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE jobs SET status = ?, finished_at = datetime('now'), "
+                "error = ?, github_run_id = COALESCE(?, github_run_id) WHERE id = ?",
+                (status, error, github_run_id, job_id),
             )
             self.conn.commit()
         finally:

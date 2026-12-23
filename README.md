@@ -14,6 +14,7 @@ The compression does not run on the bot host: the bot is just the interface and 
 - 🔐 Access control through a SQLite allow-list (`users.db`).
 - 👥 Admin-only `/add` and `/admin` commands to authorize users by `@username` (after they start the bot) or by numeric `chat_id`. `/add @username <days>` / `/add <chat_id> <days>` sets or extends a subscription; `/admin` grants a permanent admin role. Expired users are blocked automatically and notified, and the bot checks for expired plans every 2 hours.
 - ✏️ Admins can edit the plan message with `/editarplanes` (interactive or inline) and restore the default with `/resetplanes`; the message is stored in the `settings` table.
+- 🗂️ Persistent FIFO queue in SQLite: each user can have one active compression at a time, while different users can compress in parallel. Additional videos from the same user wait in order and start automatically when the current one finishes. If a plan expires while videos are queued, those queued jobs still run.
 - ☁️ Compression runs on GitHub Actions (no CPU load on the bot host).
 - 📦 Result is uploaded to [EasySend](https://easysend.co) and the final link is sent back to Telegram.
 - ✅❌ Success and failure messages are sent to the chat that started the request.
@@ -45,8 +46,9 @@ User (Telegram)
 1. `main.py` long-polls the Telegram `getUpdates` endpoint.
 2. On receiving a URL, it checks that the `chat_id` exists in the database and shows the compression level keyboard.
 3. After the user taps a level, it shows the subtitle keyboard.
-4. When a subtitle mode is chosen, it triggers the GitHub Actions workflow with `video_url`, `chat_id`, `scale`, `subtitles`, and `message_id` inputs.
+4. When a subtitle mode is chosen, the bot saves a job in the FIFO queue. If the user has no active job, it dispatches the GitHub Actions workflow with `video_url`, `chat_id`, `scale`, `subtitles`, `message_id`, and `job_id` inputs; otherwise the job waits and shows its queue position.
 5. The workflow downloads the video (and subtitles when available), compresses it, uploads it to EasySend, edits the Telegram progress message after each stage, and notifies the chat through the Telegram API (success or failure).
+6. The bot polls GitHub Actions workflow runs by `run-name` (`video-job-<job_id>`) to detect completion, frees the user's slot, and dispatches the next queued job for that user.
 
 ---
 
@@ -55,8 +57,8 @@ User (Telegram)
 | File | Description |
 | --- | --- |
 | `main.py` | Telegram bot: polling, commands, scale keyboard, workflow dispatch, and notifications. |
-| `db_manager.py` | SQLite access layer: user and admin-role checks, user insertion, and access requests. |
-| `users.db` | SQLite database with the authorized users. |
+| `db_manager.py` | SQLite access layer: user/admin checks, access requests, settings, and the persistent compression job queue. |
+| `users.db` | SQLite database with authorized users, settings, access requests, and queue jobs. |
 | `.github/workflows/compress.yml` | GitHub Actions workflow that downloads, compresses, and uploads the video. |
 | `.github/scripts/telegram_progress.sh` | Updates the Telegram progress message with the current workflow stage. |
 | `requirements.txt` | Python dependencies. |
@@ -69,7 +71,7 @@ User (Telegram)
 - Python 3.9+
 - A Telegram bot created with [@BotFather](https://t.me/BotFather)
 - A GitHub repository containing the compression workflow
-- A GitHub *Personal Access Token* allowed to run workflows (`Actions: write` / `repo` scope)
+- A GitHub *Personal Access Token* allowed to run workflows and read workflow runs (`Actions: read/write` / `repo` scope)
 - An [EasySend](https://easysend.co) account (used by the workflow to host the result)
 
 Install dependencies:
@@ -105,7 +107,7 @@ BRANCH=master
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | ✅ | — | Bot token issued by BotFather. |
-| `GITHUB_TOKEN` | ✅ | — | Token allowed to dispatch workflows in the repository. |
+| `GITHUB_TOKEN` | ✅ | — | Token allowed to dispatch and read workflow runs in the repository. |
 | `REPO` | ✅ | — | Repository in `owner/repo` format. |
 | `WORKFLOW_FILE` | ❌ | `compress.yml` | Workflow file name inside `.github/workflows/`. |
 | `BRANCH` | ❌ | `master` | Branch the workflow runs on (`ref`). |
@@ -143,6 +145,14 @@ BRANCH=master
    ⏳ Subiendo...
    ```
    The workflow edits this message as each stage finishes, replacing its clock with `✅`, or with `❌` on the stage that failed.
+   If you already have an active compression, the next video is queued FIFO and shows:
+   ```text
+   🕒 En cola (posición 1)...
+   ⏳ Descargando...
+   ⏳ Procesando...
+   ⏳ Subiendo...
+   ```
+   When your current compression finishes, the next queued one starts automatically and its queue text is replaced by the live progress. Other users can compress their own videos in parallel.
 8. When the workflow finishes you receive the download link (`✅ Video comprimido con éxito: …`) or a failure notice (`❌ Fallo durante la compresión.`). When subtitles were requested but none were found, the success message adds `⚠️ No se encontraron subtítulos; se comprimió sin ellos.`
 
 Stop the bot with `Ctrl+C`. The database connection is closed in the `finally` block.
@@ -177,6 +187,33 @@ CREATE TABLE users (
 - `access_requests` stores unauthorized users who contacted the bot (`chat_id`, `username`, `date`) so an admin can approve them; the request is deleted once the user is added.
 - `settings` stores editable key/value settings such as `plans_message` (the message shown by `/planes` and to unauthorized users). When it is not set, the default plan message from `main.py` is used.
 
+Compression jobs are stored in `jobs`:
+
+```sql
+CREATE TABLE jobs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id          INTEGER NOT NULL,
+    video_url        TEXT NOT NULL,
+    scale            TEXT NOT NULL,
+    subtitles        TEXT NOT NULL,
+    subtitle_file_id TEXT,
+    message_id       INTEGER,
+    status           TEXT NOT NULL CHECK (
+        status IN ('queued', 'dispatching', 'running', 'done', 'failed', 'cancelled')
+    ) DEFAULT 'queued',
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    dispatched_at    TEXT,
+    finished_at      TEXT,
+    github_run_id    INTEGER,
+    error            TEXT
+);
+```
+
+- A user can have only one active job (`dispatching` or `running`) at a time. New videos are stored as `queued` with ascending `id` order per `chat_id`, giving FIFO behavior. Different users can have active jobs in parallel.
+- The bot marks a job `running` after dispatching the workflow and polls `GET /actions/workflows/<workflow>/runs` while active jobs exist. It matches the workflow's top-level `run-name` (`video-job-<job_id>`) to know when the run completes, then dispatches the next queued job.
+- Jobs persist in SQLite across bot restarts. On startup, queued jobs with no active job are dispatched, and active jobs are reconciled with GitHub.
+- Queued jobs are not rechecked against `users.expires_at`: if a plan expires while a video is waiting, that queued job still runs.
+
 To authorize a user:
 
 ```bash
@@ -201,7 +238,7 @@ Or, from Telegram as an admin:
 
 ## 🔄 Compression workflow
 
-Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch` (inputs: `video_url`, `chat_id`, `scale`, `subtitles`, optional `subtitle_file_id`, optional `message_id`). Steps:
+Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch` (inputs: `video_url`, `chat_id`, `scale`, `subtitles`, optional `subtitle_file_id`, optional `message_id`, optional `job_id`). The workflow has `run-name: video-job-${{ inputs.job_id }}` so the bot can match its run for queue tracking. Steps:
 
 1. **Checkout** the repository.
 2. **Install `yt-dlp` + FFmpeg** (`AnimMouse/setup-yt-dlp@v3`).
@@ -259,7 +296,8 @@ The job has a 90-minute timeout.
 
 - **Polling, not webhooks:** the bot calls `getUpdates` with `timeout=30` and sleeps 2 s between iterations; no domain or public port is needed.
 - **In-memory state:** pending selections live in the `pending` dict (`chat_id → {video_url, message_id}`). If the bot restarts between the link and the scale choice, the session is lost and the user sees `⚠️ Sesión expirada`. Also, a new URL from the same chat overwrites the previous one.
-- **One compression per request:** each valid callback consumes the pending entry and dispatches an independent workflow run.
+- **Persistent queue:** jobs already submitted to the queue live in SQLite (`jobs` table), so they survive bot restarts. There is one active compression per user (several users can run in parallel) and queued videos from the same user are processed FIFO.
+- **Expired plans and queued jobs:** expiration blocks new messages and callbacks, but jobs already queued continue and are dispatched even if the user's plan expires while waiting.
 - **Telegram limits:** the result is delivered as a link (not a file), which avoids the 50 MB bot upload limit.
 
 ---
@@ -280,6 +318,7 @@ The job has a 90-minute timeout.
 | --- | --- |
 | Bot does not reply at all | Check `TELEGRAM_BOT_TOKEN`, the bot console errors, and that `python main.py` is running. Unauthorized users should still receive the plans message. |
 | `❌ No pude iniciar la compresión` | Wrong `REPO`, `WORKFLOW_FILE`, `BRANCH`, or `GITHUB_TOKEN`. Check the console: it prints `[workflow] status=… body=…`. |
+| `🕒 En cola` never advances | Check that `GITHUB_TOKEN` can read workflow runs (`GET /actions/workflows/<workflow>/runs`); the console prints `[workflow runs] status=…` on errors. Also verify the workflow uses `run-name: video-job-${{ inputs.job_id }}`. |
 | `⚠️ Sesión expirada` | The bot restarted or another URL was sent before choosing a scale. Send the link again. |
 | Workflow download fails | Private or age-restricted links: check the `YOUTUBE_COOKIES` secret. |
 | `❌ EasySend did not return a valid URL` | Service outage, changed response format, or file too large. Check the `Response: …` log line. |

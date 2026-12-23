@@ -1,6 +1,7 @@
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 import requests
 from dotenv import load_dotenv
@@ -17,6 +18,10 @@ BRANCH = os.getenv("BRANCH", "master")
 
 TG_API = f"https://api.telegram.org/bot{TOKEN}"
 GH_API = f"https://api.github.com/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+GH_RUNS_API = f"https://api.github.com/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/runs"
+
+JOB_CHECK_INTERVAL = 5
+JOB_RUN_NOT_FOUND_GRACE = 120
 
 URL_RE = re.compile(r'https?://\S+')
 
@@ -60,6 +65,15 @@ def progress_text(download="⏳", process="⏳", upload="⏳"):
         f"{download} Descargando...\n"
         f"{process} Procesando...\n"
         f"{upload} Subiendo..."
+    )
+
+
+def queue_text(position):
+    return (
+        f"🕒 En cola (posición {position})...\n"
+        "⏳ Descargando...\n"
+        "⏳ Procesando...\n"
+        "⏳ Subiendo..."
     )
 
 
@@ -146,6 +160,14 @@ def manual_subtitle_keyboard(level):
     }
 
 
+def github_headers():
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
 def trigger_workflow(
     video_url,
     chat_id,
@@ -153,12 +175,8 @@ def trigger_workflow(
     subtitles,
     subtitle_file_id="",
     message_id=None,
+    job_id=None,
 ):
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
     inputs = {
         "video_url": video_url,
         "chat_id": str(chat_id),
@@ -169,12 +187,14 @@ def trigger_workflow(
         inputs["subtitle_file_id"] = subtitle_file_id
     if message_id is not None:
         inputs["message_id"] = str(message_id)
+    if job_id is not None:
+        inputs["job_id"] = str(job_id)
     payload = {
         "ref": BRANCH,
         "inputs": inputs,
     }
     try:
-        r = requests.post(GH_API, headers=headers, json=payload, timeout=15)
+        r = requests.post(GH_API, headers=github_headers(), json=payload, timeout=15)
         if r.status_code == 204:
             return True
         print(f"[workflow] status={r.status_code} body={r.text}")
@@ -184,12 +204,29 @@ def trigger_workflow(
         return False
 
 
-def get_updates(offset=None):
+def get_workflow_runs():
+    try:
+        r = requests.get(
+            GH_RUNS_API,
+            headers=github_headers(),
+            params={"event": "workflow_dispatch", "per_page": 100},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            print(f"[workflow runs] status={r.status_code} body={r.text}")
+            return None
+        return r.json().get("workflow_runs", [])
+    except Exception as e:
+        print(f"[workflow runs] {e}")
+        return None
+
+
+def get_updates(offset=None, poll_timeout=30):
     try:
         r = requests.get(f"{TG_API}/getUpdates", params={
-            "timeout": 30,
+            "timeout": poll_timeout,
             "offset": offset,
-        }, timeout=40)
+        }, timeout=poll_timeout + 10)
         return r.json()
     except Exception as e:
         print(f"[get_updates] {e}")
@@ -532,16 +569,13 @@ def handle_callback(cq):
             edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
             return
 
-        if trigger_workflow(
-            info["video_url"],
+        enqueue_job(
             chat_id,
+            info["video_url"],
             scale,
             mode,
             message_id=message_id,
-        ):
-            edit_message(chat_id, message_id, progress_text())
-        else:
-            edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
+        )
         return
 
     if data.startswith("manual:"):
@@ -565,17 +599,170 @@ def handle_callback(cq):
             return
 
         pending.pop(chat_id, None)
-        if trigger_workflow(
-            info["video_url"],
+        enqueue_job(
             chat_id,
+            info["video_url"],
             scale,
             mode,
             info["subtitle_file_id"],
             message_id=message_id,
+        )
+
+
+def refresh_queued_positions(chat_id):
+    queued = db_manager.get_queued_jobs_for_chat(chat_id)
+    for position, job in enumerate(queued, start=1):
+        if job["message_id"] is not None:
+            edit_message(chat_id, job["message_id"], queue_text(position))
+
+
+def dispatch_next_job(chat_id):
+    while not db_manager.has_active_job_for_chat(chat_id):
+        job = db_manager.get_next_queued_job(chat_id)
+        if not job:
+            return
+        db_manager.mark_job_dispatching(job["id"])
+        if trigger_workflow(
+            job["video_url"],
+            chat_id,
+            job["scale"],
+            job["subtitles"],
+            job["subtitle_file_id"] or "",
+            message_id=job["message_id"],
+            job_id=job["id"],
         ):
-            edit_message(chat_id, message_id, progress_text())
-        else:
-            edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
+            db_manager.mark_job_running(job["id"])
+            if job["message_id"] is not None:
+                edit_message(chat_id, job["message_id"], progress_text())
+            if db_manager.get_next_queued_job(chat_id) is not None:
+                refresh_queued_positions(chat_id)
+            return
+
+        db_manager.finish_job(job["id"], "failed", error="dispatch failed")
+        if job["message_id"] is not None:
+            edit_message(
+                chat_id,
+                job["message_id"],
+                "❌ No pude iniciar la compresión. Inténtalo más tarde.",
+            )
+
+
+def enqueue_job(
+    chat_id,
+    video_url,
+    scale,
+    subtitles,
+    subtitle_file_id="",
+    message_id=None,
+):
+    job_id = db_manager.create_job(
+        chat_id,
+        video_url,
+        scale,
+        subtitles,
+        subtitle_file_id or None,
+        message_id,
+    )
+    if db_manager.has_active_job_for_chat(chat_id):
+        if message_id is not None:
+            position = db_manager.count_queued_jobs(chat_id)
+            edit_message(chat_id, message_id, queue_text(position))
+        return job_id
+
+    dispatch_next_job(chat_id)
+    job = db_manager.get_job(job_id)
+    if job is not None and job["status"] == "queued":
+        refresh_queued_positions(chat_id)
+    return job_id
+
+
+def parse_db_utc(value):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+
+
+def process_jobs():
+    active_jobs = db_manager.get_active_jobs()
+    if active_jobs:
+        runs = get_workflow_runs()
+        if runs is not None:
+            runs_by_title = {}
+            for run in runs:
+                title = run.get("display_title")
+                if title and title not in runs_by_title:
+                    runs_by_title[title] = run
+
+            finished_chats = set()
+            now = datetime.now(timezone.utc)
+            for job in active_jobs:
+                run = runs_by_title.get(f"video-job-{job['id']}")
+                run_id = run.get("id") if run else None
+                if run:
+                    if job["status"] != "running":
+                        db_manager.mark_job_running(job["id"], run_id)
+                    elif run_id != job["github_run_id"]:
+                        db_manager.set_job_github_run_id(job["id"], run_id)
+
+                    if run.get("status") == "completed":
+                        conclusion = run.get("conclusion") or "unknown"
+                        if conclusion == "success":
+                            db_manager.finish_job(
+                                job["id"],
+                                "done",
+                                github_run_id=run_id,
+                            )
+                        else:
+                            db_manager.finish_job(
+                                job["id"],
+                                "failed",
+                                error=conclusion,
+                                github_run_id=run_id,
+                            )
+                            if (
+                                conclusion == "cancelled"
+                                and job["message_id"] is not None
+                            ):
+                                edit_message(
+                                    job["chat_id"],
+                                    job["message_id"],
+                                    "❌ La compresión fue cancelada.",
+                                )
+                        finished_chats.add(job["chat_id"])
+                    continue
+
+                dispatched_at = parse_db_utc(
+                    job["dispatched_at"] or job["created_at"]
+                )
+                if (
+                    dispatched_at is not None
+                    and (now - dispatched_at).total_seconds()
+                    > JOB_RUN_NOT_FOUND_GRACE
+                ):
+                    db_manager.finish_job(
+                        job["id"],
+                        "failed",
+                        error="workflow run not found",
+                    )
+                    if job["message_id"] is not None:
+                        edit_message(
+                            job["chat_id"],
+                            job["message_id"],
+                            "❌ No se encontró el workflow de compresión.",
+                        )
+                    finished_chats.add(job["chat_id"])
+
+            for chat_id in finished_chats:
+                dispatch_next_job(chat_id)
+
+    for chat_id in db_manager.get_chats_with_queued_jobs():
+        if not db_manager.has_active_job_for_chat(chat_id):
+            dispatch_next_job(chat_id)
 
 
 def check_expired_users():
@@ -591,16 +778,26 @@ def main():
     print("🤖 Bot started. Waiting for messages...")
     offset = None
     next_expiry_check = 0
+    next_job_check = 0
     try:
         while True:
-            if time.time() >= next_expiry_check:
+            now = time.time()
+            if now >= next_expiry_check:
                 try:
                     check_expired_users()
                 except Exception as e:
                     print(f"[check_expired_users] {e}")
                 next_expiry_check = time.time() + 2 * 60 * 60
 
-            updates = get_updates(offset)
+            if now >= next_job_check:
+                try:
+                    process_jobs()
+                except Exception as e:
+                    print(f"[process_jobs] {e}")
+                next_job_check = time.time() + JOB_CHECK_INTERVAL
+
+            poll_timeout = 5 if db_manager.has_active_or_queued_jobs() else 30
+            updates = get_updates(offset, poll_timeout=poll_timeout)
             for update in updates.get("result", []):
                 offset = update["update_id"] + 1
 

@@ -1,4 +1,5 @@
 name: Compress Video
+run-name: video-job-${{ inputs.job_id }}
 
 on:
   workflow_dispatch:
@@ -31,6 +32,11 @@ on:
         type: string
       message_id:
         description: "Telegram message ID to update with progress"
+        required: false
+        default: ""
+        type: string
+      job_id:
+        description: "Queue job ID used to track workflow completion"
         required: false
         default: ""
         type: string
