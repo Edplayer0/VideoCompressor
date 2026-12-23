@@ -13,6 +13,7 @@ The compression does not run on the bot host: the bot is just the interface and 
 - 💬 Optional subtitle choice after the level: **Sin subtítulos**, **Soft** (MKV subtitle tracks; Spanish + English), **Incrustados** (burned in; Spanish preferred, English fallback) or **Manual (.srt)** (send a `.srt` file from Telegram and choose soft or burned). If no subtitles are found, compression continues without them and the user is notified.
 - 🔐 Access control through a SQLite allow-list (`users.db`).
 - 👥 Admin-only `/add` and `/admin` commands to authorize users by `@username` (after they start the bot) or by numeric `chat_id`. `/admin` grants the admin role directly (promoting existing users if needed).
+- ✏️ Admins can edit the plan message with `/editarplanes` (interactive or inline) and restore the default with `/resetplanes`; the message is stored in the `settings` table.
 - ☁️ Compression runs on GitHub Actions (no CPU load on the bot host).
 - 📦 Result is uploaded to [EasySend](https://easysend.co) and the final link is sent back to Telegram.
 - ✅❌ Success and failure messages are sent to the chat that started the request.
@@ -123,7 +124,7 @@ BRANCH=master
    The console prints `🤖 Bot started. Waiting for messages...`
 
 2. In Telegram, send `/start` to the bot to see the welcome message.
-3. An administrator can authorize users with `/add @username` (the user must have started the bot with `/start` or `/id` first) or `/add <chat_id>`. Use `/admin @username` or `/admin <chat_id>` to grant the admin role directly. Anyone can use `/id` to get their own chat ID.
+3. An administrator can authorize users with `/add @username` (the user must have written to the bot first) or `/add <chat_id>`. Use `/admin @username` or `/admin <chat_id>` to grant the admin role directly. Authorized users can use `/id` to get their own chat ID, and anyone can use `/planes` to see the available plans. Admins can edit the plans with `/editarplanes <texto>` or `/editarplanes` (interactive) and restore the default with `/resetplanes`.
 4. Send a link, for example:
 
    ```text
@@ -156,9 +157,10 @@ CREATE TABLE users (
 );
 ```
 
-- Only registered `chat_id`s can interact with the bot; everyone else is silently ignored (except for `/start` and `/id`, which record an access request and return the user's ID).
+- Only registered `chat_id`s can use the bot. Unauthorized users receive a welcome message with the available plans (250 per week, 600 per month) and are recorded in `access_requests` so an admin can approve them with `/add @username`.
 - `db_manager.verify_admin()` checks the `admin` role (available for future administrative features).
 - `access_requests` stores unauthorized users who contacted the bot (`chat_id`, `username`, `date`) so an admin can approve them with `/add @username`; the request is deleted once the user is added.
+- `settings` stores editable key/value settings such as `plans_message` (the message shown by `/planes` and to unauthorized users). When it is not set, the default plan message from `main.py` is used.
 
 To authorize a user:
 

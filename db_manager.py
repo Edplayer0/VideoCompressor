@@ -17,6 +17,12 @@ class DatabaseManager:
                     date TEXT NOT NULL DEFAULT (datetime('now'))
                 )
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
             self.conn.commit()
         finally:
             cursor.close()
@@ -95,6 +101,34 @@ class DatabaseManager:
         cursor = self.conn.cursor()
         try:
             cursor.execute("DELETE FROM access_requests WHERE chat_id = ?", (chat_id,))
+            self.conn.commit()
+        finally:
+            cursor.close()
+
+    def get_setting(self, key: str):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
+            row = cursor.fetchone()
+            return row[0] if row else None
+        finally:
+            cursor.close()
+
+    def set_setting(self, key: str, value: str):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+            self.conn.commit()
+        finally:
+            cursor.close()
+
+    def delete_setting(self, key: str):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute("DELETE FROM settings WHERE key = ?", (key,))
             self.conn.commit()
         finally:
             cursor.close()

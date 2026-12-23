@@ -36,7 +36,23 @@ SUBTITLE_MODES = {
 
 MAX_SUBTITLE_SIZE = 20 * 1024 * 1024
 
+DEFAULT_PLANS_MESSAGE = (
+    "👋 ¡Hola! Soy el bot de Video Compress 🎬\n\n"
+    "✨ Comprimo tus videos de forma rápida y sencilla, con distintos niveles de calidad y opciones de subtítulos.\n\n"
+    "💎 Planes disponibles:\n\n"
+    "📅 Semanal — 250 por semana\n"
+    "✔️ Compresión durante 7 días\n\n"
+    "🗓️ Mensual — 600 al mes\n"
+    "✔️ Compresión durante 30 días\n\n"
+    "💬 Para activar tu plan, escribe a @edgar_ayuso."
+)
+
 pending = {}  # {chat_id: {"video_url": str, "message_id": int}}
+pending_plan_edits = set()
+
+
+def get_plans_message():
+    return db_manager.get_setting("plans_message") or DEFAULT_PLANS_MESSAGE
 
 
 def send_message(chat_id, text):
@@ -271,17 +287,23 @@ def handle_message(msg):
 
     if not db_manager.verify_id(chat_id):
         db_manager.record_access_request(chat_id, username)
-        if command in ("/start", "/id"):
-            if username:
-                add_hint = f"/add @{username} o /add {chat_id}"
-            else:
-                add_hint = f"/add {chat_id}"
-            send_message(
-                chat_id,
-                f"🔒 Tu solicitud de acceso fue registrada.\n\n"
-                f"🆔 Tu ID es: {chat_id}\n\n"
-                f"Pide a un administrador que te agregue con {add_hint}."
-            )
+        send_message(chat_id, get_plans_message())
+        return
+
+    if chat_id in pending_plan_edits:
+        if command == "/cancelar":
+            pending_plan_edits.discard(chat_id)
+            send_message(chat_id, "❌ Edición de planes cancelada.")
+            return
+        if text and not text.startswith("/"):
+            db_manager.set_setting("plans_message", text)
+            pending_plan_edits.discard(chat_id)
+            send_message(chat_id, "✅ Planes actualizados correctamente.")
+            return
+        send_message(
+            chat_id,
+            "✏️ Estás editando los planes. Envía el nuevo texto o /cancelar para cancelar.",
+        )
         return
 
     if command == "/start":
@@ -293,6 +315,34 @@ def handle_message(msg):
 
     if command == "/id":
         send_message(chat_id, f"🆔 Tu ID es: {chat_id}")
+        return
+
+    if command == "/planes":
+        send_message(chat_id, get_plans_message())
+        return
+
+    if command == "/editarplanes":
+        if not db_manager.verify_admin(chat_id):
+            send_message(chat_id, "❌ Solo los administradores pueden usar /editarplanes.")
+            return
+        if argument:
+            db_manager.set_setting("plans_message", argument)
+            send_message(chat_id, "✅ Planes actualizados correctamente.")
+        else:
+            pending_plan_edits.add(chat_id)
+            send_message(
+                chat_id,
+                "✏️ Envía el nuevo mensaje de planes. Puedes usar varias líneas y emojis.\n\n"
+                "Para cancelar, envía /cancelar.",
+            )
+        return
+
+    if command == "/resetplanes":
+        if not db_manager.verify_admin(chat_id):
+            send_message(chat_id, "❌ Solo los administradores pueden usar /resetplanes.")
+            return
+        db_manager.delete_setting("plans_message")
+        send_message(chat_id, "✅ Planes restablecidos al mensaje por defecto.")
         return
 
     if command in ("/add", "/admin"):
