@@ -55,6 +55,14 @@ def get_plans_message():
     return db_manager.get_setting("plans_message") or DEFAULT_PLANS_MESSAGE
 
 
+def progress_text(download="⏳", process="⏳", upload="⏳"):
+    return (
+        f"{download} Descargando...\n"
+        f"{process} Procesando...\n"
+        f"{upload} Subiendo..."
+    )
+
+
 def send_message(chat_id, text):
     try:
         requests.post(f"{TG_API}/sendMessage", json={
@@ -136,7 +144,14 @@ def manual_subtitle_keyboard(level):
     }
 
 
-def trigger_workflow(video_url, chat_id, scale, subtitles, subtitle_file_id=""):
+def trigger_workflow(
+    video_url,
+    chat_id,
+    scale,
+    subtitles,
+    subtitle_file_id="",
+    message_id=None,
+):
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -150,6 +165,8 @@ def trigger_workflow(video_url, chat_id, scale, subtitles, subtitle_file_id=""):
     }
     if subtitle_file_id:
         inputs["subtitle_file_id"] = subtitle_file_id
+    if message_id is not None:
+        inputs["message_id"] = str(message_id)
     payload = {
         "ref": BRANCH,
         "inputs": inputs,
@@ -500,13 +517,14 @@ def handle_callback(cq):
             edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
             return
 
-        if trigger_workflow(info["video_url"], chat_id, scale, mode):
-            suffix = "" if mode == "none" else f" ({SUBTITLE_MODES[mode].lower()})"
-            edit_message(
-                chat_id,
-                message_id,
-                f"⏳ Procesando con nivel {level}{suffix}. Te aviso cuando esté listo.",
-            )
+        if trigger_workflow(
+            info["video_url"],
+            chat_id,
+            scale,
+            mode,
+            message_id=message_id,
+        ):
+            edit_message(chat_id, message_id, progress_text())
         else:
             edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
         return
@@ -538,13 +556,9 @@ def handle_callback(cq):
             scale,
             mode,
             info["subtitle_file_id"],
+            message_id=message_id,
         ):
-            suffix = f" ({SUBTITLE_MODES[mode].lower()}, manual)"
-            edit_message(
-                chat_id,
-                message_id,
-                f"⏳ Procesando con nivel {level}{suffix}. Te aviso cuando esté listo.",
-            )
+            edit_message(chat_id, message_id, progress_text())
         else:
             edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
 

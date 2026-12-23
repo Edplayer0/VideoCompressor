@@ -29,6 +29,11 @@ on:
         required: false
         default: ""
         type: string
+      message_id:
+        description: "Telegram message ID to update with progress"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   compress:
@@ -119,6 +124,14 @@ jobs:
           echo "Downloaded file: $INPUT"
           ls -lh "$INPUT"
           find . -maxdepth 1 -type f -name 'input.*.srt' -print
+
+      - name: Update Telegram progress (downloaded)
+        if: success()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ github.event.inputs.chat_id }}
+          TELEGRAM_MESSAGE_ID: ${{ github.event.inputs.message_id }}
+        run: bash .github/scripts/telegram_progress.sh "✅" "⏳" "⏳"
 
       - name: Compress with FFmpeg
         id: compress
@@ -269,6 +282,14 @@ jobs:
           echo "subtitles_status=$SUBS_STATUS" >> "$GITHUB_OUTPUT"
           ls -lh "$OUTPUT"
 
+      - name: Update Telegram progress (processed)
+        if: success()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ github.event.inputs.chat_id }}
+          TELEGRAM_MESSAGE_ID: ${{ github.event.inputs.message_id }}
+        run: bash .github/scripts/telegram_progress.sh "✅" "✅" "⏳"
+
       - name: Upload to EasySend
         id: upload
         run: |
@@ -298,6 +319,14 @@ jobs:
           echo "✅ Link generated: $LINK"
           echo "link=$LINK" >> $GITHUB_OUTPUT
 
+      - name: Update Telegram progress (uploaded)
+        if: success()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ github.event.inputs.chat_id }}
+          TELEGRAM_MESSAGE_ID: ${{ github.event.inputs.message_id }}
+        run: bash .github/scripts/telegram_progress.sh "✅" "✅" "✅"
+
       - name: Notify Telegram (success)
         if: success()
         run: |
@@ -309,6 +338,36 @@ jobs:
             "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
             --data-urlencode "chat_id=${{ github.event.inputs.chat_id }}" \
             --data-urlencode "text=$TEXT"
+
+      - name: Update Telegram progress (failed)
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ github.event.inputs.chat_id }}
+          TELEGRAM_MESSAGE_ID: ${{ github.event.inputs.message_id }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          COMPRESS_OUTCOME: ${{ steps.compress.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          DOWNLOAD_STATUS="❌"
+          PROCESS_STATUS="⏳"
+          UPLOAD_STATUS="⏳"
+
+          if [[ "${DOWNLOAD_OUTCOME:-}" == "success" ]]; then
+            DOWNLOAD_STATUS="✅"
+            if [[ "${COMPRESS_OUTCOME:-}" == "success" ]]; then
+              PROCESS_STATUS="✅"
+              if [[ "${UPLOAD_OUTCOME:-}" == "success" ]]; then
+                UPLOAD_STATUS="✅"
+              else
+                UPLOAD_STATUS="❌"
+              fi
+            else
+              PROCESS_STATUS="❌"
+            fi
+          fi
+
+          bash .github/scripts/telegram_progress.sh "$DOWNLOAD_STATUS" "$PROCESS_STATUS" "$UPLOAD_STATUS"
 
       - name: Notify Telegram (failure)
         if: failure()

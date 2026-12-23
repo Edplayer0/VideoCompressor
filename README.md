@@ -45,8 +45,8 @@ User (Telegram)
 1. `main.py` long-polls the Telegram `getUpdates` endpoint.
 2. On receiving a URL, it checks that the `chat_id` exists in the database and shows the compression level keyboard.
 3. After the user taps a level, it shows the subtitle keyboard.
-4. When a subtitle mode is chosen, it triggers the GitHub Actions workflow with `video_url`, `chat_id`, `scale`, and `subtitles` inputs.
-5. The workflow downloads the video (and subtitles when available), compresses it, uploads it to EasySend, and notifies the chat through the Telegram API (success or failure).
+4. When a subtitle mode is chosen, it triggers the GitHub Actions workflow with `video_url`, `chat_id`, `scale`, `subtitles`, and `message_id` inputs.
+5. The workflow downloads the video (and subtitles when available), compresses it, uploads it to EasySend, edits the Telegram progress message after each stage, and notifies the chat through the Telegram API (success or failure).
 
 ---
 
@@ -58,6 +58,7 @@ User (Telegram)
 | `db_manager.py` | SQLite access layer: user and admin-role checks, user insertion, and access requests. |
 | `users.db` | SQLite database with the authorized users. |
 | `.github/workflows/compress.yml` | GitHub Actions workflow that downloads, compresses, and uploads the video. |
+| `.github/scripts/telegram_progress.sh` | Updates the Telegram progress message with the current workflow stage. |
 | `requirements.txt` | Python dependencies. |
 | `.gitignore` | Keeps `.env` out of version control. |
 
@@ -135,7 +136,13 @@ BRANCH=master
 6. Pick the subtitle mode: `Sin subtítulos`, `Soft`, `Incrustados` or `Manual (.srt)`.
    - If you choose `Manual (.srt)`, send a `.srt` document (up to 20 MB) and then choose `Soft` or `Incrustados`.
    - Sending a new link while the bot waits for the `.srt` cancels that subtitle prompt.
-7. The bot replies `⏳ Procesando con nivel <level>. Te aviso cuando esté listo.` (or with `(soft)`, `(incrustados)` or `(..., manual)`).
+7. The bot shows the live progress message in the same chat:
+   ```text
+   ⏳ Descargando...
+   ⏳ Procesando...
+   ⏳ Subiendo...
+   ```
+   The workflow edits this message as each stage finishes, replacing its clock with `✅`, or with `❌` on the stage that failed.
 8. When the workflow finishes you receive the download link (`✅ Video comprimido con éxito: …`) or a failure notice (`❌ Fallo durante la compresión.`). When subtitles were requested but none were found, the success message adds `⚠️ No se encontraron subtítulos; se comprimió sin ellos.`
 
 Stop the bot with `Ctrl+C`. The database connection is closed in the `finally` block.
@@ -194,7 +201,7 @@ Or, from Telegram as an admin:
 
 ## 🔄 Compression workflow
 
-Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch` (inputs: `video_url`, `chat_id`, `scale`, `subtitles`, optional `subtitle_file_id`). Steps:
+Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch` (inputs: `video_url`, `chat_id`, `scale`, `subtitles`, optional `subtitle_file_id`, optional `message_id`). Steps:
 
 1. **Checkout** the repository.
 2. **Install `yt-dlp` + FFmpeg** (`AnimMouse/setup-yt-dlp@v3`).
@@ -203,11 +210,13 @@ Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch
    - A direct URL with a video extension → `curl -L --fail`. Direct files have no external subtitles; if the media itself contains embedded subtitle tracks, `ffprobe` detects them.
    - Any other link → `yt-dlp` (best video + best audio, merged to MP4, no playlists). When `subtitles` is `soft` or `burned` and no manual file is provided, it uses `--write-subs --write-auto-subs --sub-langs "es.*,en.*" --convert-subs srt`.
    - If `subtitle_file_id` is provided, the workflow resolves it with Telegram `getFile` using the bot token and downloads it as `input.manual.srt`; automatic subtitle download is skipped.
+   - After a successful download, the progress message is edited to mark `✅ Descargando...`.
 5. **Compress** with FFmpeg:
    - `subtitles: none` → no subtitle processing.
    - `subtitles: soft` → downloaded Spanish/English subtitles (or embedded tracks) are added as selectable tracks in the MKV.
    - `subtitles: burned` → the first available subtitle (Spanish first, then English) is burned into the video with the `subtitles` filter; embedded text tracks are extracted first.
    - If no subtitles are found, FFmpeg runs normally and the Telegram success message includes a warning.
+   - After a successful compression, the progress message marks `✅ Descargando...` and `✅ Procesando...`.
 
    ```bash
    ffmpeg -y -i input \
@@ -228,8 +237,9 @@ Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch
    | Audio | AAC stereo, 32 kbps |
 
 6. **Upload to EasySend** (`POST https://easysend.co/api/v1/upload`) and extract `share_link` from the response.
-7. **Notify Telegram** (success or failure).
-8. **Clean up** the cookies file (`if: always()`).
+7. **Update Telegram progress** after download, compression, and upload (`✅` for completed stages, `⏳` for pending ones). If any step fails, the failed stage is marked `❌`.
+8. **Notify Telegram** (success or failure).
+9. **Clean up** the cookies file (`if: always()`).
 
 The job has a 90-minute timeout.
 
