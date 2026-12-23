@@ -10,7 +10,9 @@ The compression does not run on the bot host: the bot is just the interface and 
 
 - 🖇️ Accepts direct video file links (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`) and links from any platform supported by `yt-dlp` (YouTube, TikTok, Instagram, and many more).
 - 🎚️ Compression level chosen from an inline keyboard: **ULTRA (144p), HIGH (240p), MEDIUM (360p), LOW (480p)**.
+- 💬 Optional subtitle choice after the level: **Sin subtítulos**, **Soft** (MKV subtitle tracks; Spanish + English), **Incrustados** (burned in; Spanish preferred, English fallback) or **Manual (.srt)** (send a `.srt` file from Telegram and choose soft or burned). If no subtitles are found, compression continues without them and the user is notified.
 - 🔐 Access control through a SQLite allow-list (`users.db`).
+- 👥 Admin-only `/add` and `/admin` commands to authorize users by `@username` (after they start the bot) or by numeric `chat_id`. `/admin` grants the admin role directly (promoting existing users if needed).
 - ☁️ Compression runs on GitHub Actions (no CPU load on the bot host).
 - 📦 Result is uploaded to [EasySend](https://easysend.co) and the final link is sent back to Telegram.
 - ✅❌ Success and failure messages are sent to the chat that started the request.
@@ -25,23 +27,25 @@ User (Telegram)
         ▼
    main.py  ──────────────►  api.telegram.org  (sendMessage / editMessageText)
         │  2. user picks a compression level (callback "level:MEDIUM")
+        │  3. user picks a subtitle mode (callback "subs:MEDIUM:soft")
         │
-        │  3. POST /actions/workflows/<workflow>/dispatches
+        │  4. POST /actions/workflows/<workflow>/dispatches
         ▼
  GitHub Actions (.github/workflows/compress.yml)
-        │  4. download (curl or yt-dlp + cookies)
-        │  5. compress with FFmpeg
-        │  6. upload output.mp4 to EasySend
+        │  5. download (curl or yt-dlp + cookies + optional subtitles)
+        │  6. compress with FFmpeg (soft/burned subtitles if selected)
+        │  7. upload output.mkv to EasySend
         ▼
-   Telegram bot  ◄── 7. sendMessage with the resulting link
+   Telegram bot  ◄── 8. sendMessage with the resulting link
 ```
 
 **Step by step:**
 
 1. `main.py` long-polls the Telegram `getUpdates` endpoint.
-2. On receiving a URL, it checks that the `chat_id` exists in the database and shows the scale keyboard.
-3. When a scale is tapped, it triggers the GitHub Actions workflow with `video_url`, `chat_id`, and `scale` inputs.
-4. The workflow downloads the video, compresses it, uploads it to EasySend, and notifies the chat through the Telegram API (success or failure).
+2. On receiving a URL, it checks that the `chat_id` exists in the database and shows the compression level keyboard.
+3. After the user taps a level, it shows the subtitle keyboard.
+4. When a subtitle mode is chosen, it triggers the GitHub Actions workflow with `video_url`, `chat_id`, `scale`, and `subtitles` inputs.
+5. The workflow downloads the video (and subtitles when available), compresses it, uploads it to EasySend, and notifies the chat through the Telegram API (success or failure).
 
 ---
 
@@ -50,7 +54,7 @@ User (Telegram)
 | File | Description |
 | --- | --- |
 | `main.py` | Telegram bot: polling, commands, scale keyboard, workflow dispatch, and notifications. |
-| `db_manager.py` | SQLite access layer: user and admin-role checks. |
+| `db_manager.py` | SQLite access layer: user and admin-role checks, user insertion, and access requests. |
 | `users.db` | SQLite database with the authorized users. |
 | `.github/workflows/compress.yml` | GitHub Actions workflow that downloads, compresses, and uploads the video. |
 | `requirements.txt` | Python dependencies. |
@@ -119,15 +123,19 @@ BRANCH=master
    The console prints `🤖 Bot started. Waiting for messages...`
 
 2. In Telegram, send `/start` to the bot to see the welcome message.
-3. Send a link, for example:
+3. An administrator can authorize users with `/add @username` (the user must have started the bot with `/start` or `/id` first) or `/add <chat_id>`. Use `/admin @username` or `/admin <chat_id>` to grant the admin role directly. Anyone can use `/id` to get their own chat ID.
+4. Send a link, for example:
 
    ```text
    https://www.youtube.com/watch?v=xxxxxxxxxxx
    ```
 
-4. Pick the compression level from the inline buttons (`🎬 ULTRA`, `🎬 HIGH`, …).
-5. The bot replies `⏳ Procesando con nivel <level>. Te aviso cuando esté listo.`
-6. When the workflow finishes you receive the download link (`✅ Video comprimido con éxito: …`) or a failure notice (`❌ Fallo durante la compresión.`).
+5. Pick the compression level from the inline buttons (`🎬 ULTRA`, `🎬 HIGH`, …).
+6. Pick the subtitle mode: `Sin subtítulos`, `Soft`, `Incrustados` or `Manual (.srt)`.
+   - If you choose `Manual (.srt)`, send a `.srt` document (up to 20 MB) and then choose `Soft` or `Incrustados`.
+   - Sending a new link while the bot waits for the `.srt` cancels that subtitle prompt.
+7. The bot replies `⏳ Procesando con nivel <level>. Te aviso cuando esté listo.` (or with `(soft)`, `(incrustados)` or `(..., manual)`).
+8. When the workflow finishes you receive the download link (`✅ Video comprimido con éxito: …`) or a failure notice (`❌ Fallo durante la compresión.`). When subtitles were requested but none were found, the success message adds `⚠️ No se encontraron subtítulos; se comprimió sin ellos.`
 
 Stop the bot with `Ctrl+C`. The database connection is closed in the `finally` block.
 
@@ -148,8 +156,9 @@ CREATE TABLE users (
 );
 ```
 
-- Only registered `chat_id`s can interact with the bot; everyone else is silently ignored.
+- Only registered `chat_id`s can interact with the bot; everyone else is silently ignored (except for `/start` and `/id`, which record an access request and return the user's ID).
 - `db_manager.verify_admin()` checks the `admin` role (available for future administrative features).
+- `access_requests` stores unauthorized users who contacted the bot (`chat_id`, `username`, `date`) so an admin can approve them with `/add @username`; the request is deleted once the user is added.
 
 To authorize a user:
 
@@ -157,21 +166,37 @@ To authorize a user:
 sqlite3 users.db "INSERT INTO users (chat_id, role) VALUES (123456789, 'user');"
 ```
 
+Or, from Telegram as an admin:
+
+```text
+/add @username
+/add 123456789
+/admin @username
+/admin 123456789
+```
+
+`/admin` adds the user with the `admin` role, or promotes an existing user to `admin`; it can only be used by current admins.
+
 > 💡 To get your `chat_id` you can use a bot such as [@userinfobot](https://t.me/userinfobot).
 
 ---
 
 ## 🔄 Compression workflow
 
-Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch` (inputs: `video_url`, `chat_id`, `scale`). Steps:
+Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch` (inputs: `video_url`, `chat_id`, `scale`, `subtitles`, optional `subtitle_file_id`). Steps:
 
 1. **Checkout** the repository.
 2. **Install `yt-dlp` + FFmpeg** (`AnimMouse/setup-yt-dlp@v3`).
 3. **YouTube cookies** written from the `YOUTUBE_COOKIES` secret.
 4. **Download**:
-   - A direct URL with a video extension → `curl -L --fail`.
-   - Any other link → `yt-dlp` (best video + best audio, merged to MP4, no playlists).
+   - A direct URL with a video extension → `curl -L --fail`. Direct files have no external subtitles; if the media itself contains embedded subtitle tracks, `ffprobe` detects them.
+   - Any other link → `yt-dlp` (best video + best audio, merged to MP4, no playlists). When `subtitles` is `soft` or `burned` and no manual file is provided, it uses `--write-subs --write-auto-subs --sub-langs "es.*,en.*" --convert-subs srt`.
+   - If `subtitle_file_id` is provided, the workflow resolves it with Telegram `getFile` using the bot token and downloads it as `input.manual.srt`; automatic subtitle download is skipped.
 5. **Compress** with FFmpeg:
+   - `subtitles: none` → no subtitle processing.
+   - `subtitles: soft` → downloaded Spanish/English subtitles (or embedded tracks) are added as selectable tracks in the MKV.
+   - `subtitles: burned` → the first available subtitle (Spanish first, then English) is burned into the video with the `subtitles` filter; embedded text tracks are extracted first.
+   - If no subtitles are found, FFmpeg runs normally and the Telegram success message includes a warning.
 
    ```bash
    ffmpeg -y -i input \
@@ -201,7 +226,7 @@ The job has a 90-minute timeout.
 
 | Secret | Purpose |
 | --- | --- |
-| `TELEGRAM_BOT_TOKEN` | Send the final notification to the chat. |
+| `TELEGRAM_BOT_TOKEN` | Send the final notification to the chat and download manual `.srt` subtitles via `getFile`. |
 | `YOUTUBE_COOKIES` | Contents of `cookies.txt`, needed to download YouTube content that requires a session. |
 
 ---

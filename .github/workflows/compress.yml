@@ -15,6 +15,20 @@ on:
         description: "Output scale (height in pixels)"
         required: true
         type: string
+      subtitles:
+        description: "Subtitle mode (none, soft, burned)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - soft
+          - burned
+      subtitle_file_id:
+        description: "Optional Telegram file_id of a manual .srt subtitle"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   compress:
@@ -33,42 +47,227 @@ jobs:
 
       - name: Download video
         id: download
+        env:
+          MANUAL_SUB_FILE_ID: ${{ github.event.inputs.subtitle_file_id }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: |
           set -e
           URL="${{ github.event.inputs.video_url }}"
+          SUBTITLES="${{ github.event.inputs.subtitles }}"
+          SUBTITLES="${SUBTITLES:-none}"
+          MANUAL_SUB_FILE_ID="${MANUAL_SUB_FILE_ID:-}"
 
           if [[ "$URL" =~ \.(mp4|mkv|webm|mov|avi|m4v)(\?.*)?$ ]]; then
             echo "🔗 Direct link detected, downloading with curl..."
             curl -L --fail -o input.mp4 "$URL"
           else
             echo "🎬 Platform link detected, downloading with yt-dlp..."
-            yt-dlp \
-              --no-playlist \
-              --cookies cookies.txt \
-              -f "bv*[height<=480][fps<=30][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480][fps<=30]+ba/b[height<=480]/bv*+ba/b" \
-              --merge-output-format mp4 \
-              -o "input.%(ext)s" \
-            "$URL"
+            YTDLP_ARGS=(
+              --no-playlist
+              --cookies cookies.txt
+              -f "bv*[height<=480][fps<=30][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480][fps<=30]+ba/b[height<=480]/bv*+ba/b"
+              --merge-output-format mp4
+            )
+            if [[ "$SUBTITLES" != "none" && -z "$MANUAL_SUB_FILE_ID" ]]; then
+              echo "💬 Downloading subtitles (Spanish priority, English included)..."
+              YTDLP_ARGS+=(
+                --write-subs
+                --write-auto-subs
+                --sub-langs "es.*,en.*"
+                --sub-format "srt/vtt/best"
+                --convert-subs srt
+              )
+            fi
+            yt-dlp "${YTDLP_ARGS[@]}" -o "input.%(ext)s" "$URL"
           fi
 
-          INPUT=$(ls input.* | head -1)
-          echo "input_file=$INPUT" >> $GITHUB_OUTPUT
+          if [[ -n "$MANUAL_SUB_FILE_ID" ]]; then
+            echo "💬 Downloading manual subtitle from Telegram..."
+            FILE_PATH=$(curl -sS --get \
+              --data-urlencode "file_id=${MANUAL_SUB_FILE_ID}" \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getFile" \
+              | python3 -c 'import json, sys; data = json.load(sys.stdin); print(data.get("result", {}).get("file_path", ""))')
+            if [[ -z "$FILE_PATH" ]]; then
+              echo "❌ Could not resolve manual subtitle file_id"
+              exit 1
+            fi
+            curl -sS -L --fail \
+              "https://api.telegram.org/file/bot${TELEGRAM_BOT_TOKEN}/${FILE_PATH}" \
+              -o "input.manual.srt"
+            if [[ ! -s "input.manual.srt" ]]; then
+              echo "❌ Manual subtitle file is empty"
+              exit 1
+            fi
+            ls -lh input.manual.srt
+          fi
+
+          INPUT=""
+          for f in input.*; do
+            case "$f" in
+              *.srt|*.vtt|*.ass|*.ssa|*.lrc) continue ;;
+            esac
+            INPUT="$f"
+            break
+          done
+
+          if [[ -z "$INPUT" ]]; then
+            echo "❌ No media file was downloaded"
+            exit 1
+          fi
+
+          echo "input_file=$INPUT" >> "$GITHUB_OUTPUT"
           echo "Downloaded file: $INPUT"
           ls -lh "$INPUT"
+          find . -maxdepth 1 -type f -name 'input.*.srt' -print
 
       - name: Compress with FFmpeg
         id: compress
         run: |
           set -e
-          ffmpeg -y -i "${{ steps.download.outputs.input_file }}" \
-            -map 0:v:0 -map 0:a \
-            -c:a libopus \
-            -crf 32 -preset veryslow \
-            -vf "fps=20,scale=-2:${{ github.event.inputs.scale }}" \
-            -b:a 32k \
-            output.mkv
+          MEDIA="${{ steps.download.outputs.input_file }}"
+          SCALE="${{ github.event.inputs.scale }}"
+          MODE="${{ github.event.inputs.subtitles }}"
+          MODE="${MODE:-none}"
+          OUTPUT="output.mkv"
+          SUBS_STATUS="none"
 
-          ls -lh output.mkv
+          run_without_subtitles() {
+            ffmpeg -y -i "$MEDIA" \
+              -map 0:v:0 -map 0:a? \
+              -c:a libopus \
+              -crf 32 -preset veryslow \
+              -vf "fps=20,scale=-2:${SCALE}" \
+              -b:a 32k \
+              "$OUTPUT"
+          }
+
+          SUB_FILES=()
+          if [[ "$MODE" != "none" ]]; then
+            for f in input.*.srt; do
+              [[ -e "$f" ]] || continue
+              base="${f#input.}"
+              if [[ "$base" == es.* || "$base" == es-* ]]; then
+                SUB_FILES+=("$f")
+              fi
+            done
+            for f in input.*.srt; do
+              [[ -e "$f" ]] || continue
+              base="${f#input.}"
+              if [[ "$base" == en.* || "$base" == en-* ]]; then
+                SUB_FILES+=("$f")
+              fi
+            done
+            for f in input.*.srt; do
+              [[ -e "$f" ]] || continue
+              base="${f#input.}"
+              if [[ "$base" != es.* && "$base" != es-* && "$base" != en.* && "$base" != en-* ]]; then
+                SUB_FILES+=("$f")
+              fi
+            done
+          fi
+
+          SUB_STREAMS=$(ffprobe -v error -select_streams s -show_entries stream=index -of csv=p=0 "$MEDIA")
+          HAS_EMBEDDED_SUBS=0
+          if [[ -n "$SUB_STREAMS" ]]; then
+            HAS_EMBEDDED_SUBS=1
+          fi
+
+          if [[ "$MODE" == "soft" && ${#SUB_FILES[@]} -gt 0 ]]; then
+            echo "💬 Adding external subtitle tracks (soft)..."
+            EXTRA_INPUTS=()
+            SUB_MAPS=()
+            i=1
+            j=0
+            for sub in "${SUB_FILES[@]}"; do
+              EXTRA_INPUTS+=(-i "$sub")
+              SUB_MAPS+=(-map "${i}:s:0")
+              base="${sub#input.}"
+              lang="${base%%.*}"
+              case "$lang" in
+                es*) lang="spa" ;;
+                en*) lang="eng" ;;
+                manual*) lang="und" ;;
+              esac
+              SUB_MAPS+=(-metadata:s:s:${j} language="$lang")
+              echo "  Subtitle: $sub"
+              i=$((i + 1))
+              j=$((j + 1))
+            done
+
+            ffmpeg -y -i "$MEDIA" "${EXTRA_INPUTS[@]}" \
+              -map 0:v:0 -map 0:a? "${SUB_MAPS[@]}" \
+              -c:a libopus -c:s srt \
+              -crf 32 -preset veryslow \
+              -vf "fps=20,scale=-2:${SCALE}" \
+              -b:a 32k \
+              "$OUTPUT"
+            SUBS_STATUS="included"
+          elif [[ "$MODE" == "soft" && "$HAS_EMBEDDED_SUBS" -eq 1 ]]; then
+            echo "💬 Adding embedded subtitle tracks (soft)..."
+            SUB_CODECS=$(ffprobe -v error -select_streams s -show_entries stream=codec_name -of csv=p=0 "$MEDIA")
+            if echo "$SUB_CODECS" | grep -Eq 'hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle'; then
+              SUB_CODEC="copy"
+            else
+              SUB_CODEC="srt"
+            fi
+
+            ffmpeg -y -i "$MEDIA" \
+              -map 0:v:0 -map 0:a? -map 0:s? \
+              -c:a libopus -c:s "$SUB_CODEC" \
+              -crf 32 -preset veryslow \
+              -vf "fps=20,scale=-2:${SCALE}" \
+              -b:a 32k \
+              "$OUTPUT"
+            SUBS_STATUS="included"
+          elif [[ "$MODE" == "burned" ]]; then
+            BURN_SUB=""
+            if [[ ${#SUB_FILES[@]} -gt 0 ]]; then
+              BURN_SUB="${SUB_FILES[0]}"
+            elif [[ "$HAS_EMBEDDED_SUBS" -eq 1 ]]; then
+              SUB_CODEC=$(ffprobe -v error -select_streams s:0 -show_entries stream=codec_name -of csv=p=0 "$MEDIA")
+              case "$SUB_CODEC" in
+                hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle)
+                  BURN_SUB=""
+                  ;;
+                *)
+                  if ffmpeg -y -i "$MEDIA" -map 0:s:0 -c:s srt burn.srt >/dev/null 2>&1 && [[ -s burn.srt ]]; then
+                    BURN_SUB="burn.srt"
+                  else
+                    BURN_SUB=""
+                  fi
+                  ;;
+              esac
+            fi
+
+            if [[ -n "$BURN_SUB" ]]; then
+              echo "🔥 Burning subtitles from $BURN_SUB..."
+              ffmpeg -y -i "$MEDIA" \
+                -map 0:v:0 -map 0:a? \
+                -c:a libopus \
+                -crf 32 -preset veryslow \
+                -vf "fps=20,scale=-2:${SCALE},subtitles='${BURN_SUB}'" \
+                -b:a 32k \
+                "$OUTPUT"
+              SUBS_STATUS="included"
+            else
+              echo "⚠️ No burnable subtitles found; compressing without subtitles"
+              SUBS_STATUS="missing"
+            fi
+          else
+            echo "🚫 Compressing without subtitles"
+          fi
+
+          if [[ "$MODE" != "none" && "$SUBS_STATUS" == "none" ]]; then
+            echo "⚠️ No subtitles found; compressing without subtitles"
+            SUBS_STATUS="missing"
+          fi
+
+          if [[ "$SUBS_STATUS" == "missing" || "$MODE" == "none" ]]; then
+            run_without_subtitles
+          fi
+
+          echo "subtitles_status=$SUBS_STATUS" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUTPUT"
 
       - name: Upload to EasySend
         id: upload
@@ -102,10 +301,14 @@ jobs:
       - name: Notify Telegram (success)
         if: success()
         run: |
+          TEXT="✅ Video comprimido con éxito: ${{ steps.upload.outputs.link }}.mkv"
+          if [[ "${{ steps.compress.outputs.subtitles_status }}" == "missing" ]]; then
+            TEXT="$TEXT"$'\n\n⚠️ No se encontraron subtítulos; se comprimió sin ellos.'
+          fi
           curl -s -X POST \
             "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
             --data-urlencode "chat_id=${{ github.event.inputs.chat_id }}" \
-            --data-urlencode "text=✅ Video comprimido con éxito: ${{ steps.upload.outputs.link }}.mkv"
+            --data-urlencode "text=$TEXT"
 
       - name: Notify Telegram (failure)
         if: failure()

@@ -27,6 +27,15 @@ SCALE_LEVELS = {
     "LOW": "480",
 }
 
+SUBTITLE_MODES = {
+    "none": "Sin subtítulos",
+    "soft": "Soft",
+    "burned": "Incrustados",
+    "manual": "Manual (.srt)",
+}
+
+MAX_SUBTITLE_SIZE = 20 * 1024 * 1024
+
 pending = {}  # {chat_id: {"video_url": str, "message_id": int}}
 
 
@@ -54,13 +63,16 @@ def send_message_with_keyboard(chat_id, text, keyboard):
         return None
 
 
-def edit_message(chat_id, message_id, text):
+def edit_message(chat_id, message_id, text, reply_markup=None):
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     try:
-        requests.post(f"{TG_API}/editMessageText", json={
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-        }, timeout=10)
+        requests.post(f"{TG_API}/editMessageText", json=payload, timeout=10)
     except Exception as e:
         print(f"[edit_message] {e}")
 
@@ -87,19 +99,44 @@ def scale_keyboard():
     return {"inline_keyboard": rows}
 
 
-def trigger_workflow(video_url, chat_id, scale):
+def subtitle_keyboard(level):
+    rows = []
+    items = list(SUBTITLE_MODES.items())
+    for i in range(0, len(items), 2):
+        row = [
+            {"text": label, "callback_data": f"subs:{level}:{mode}"}
+            for mode, label in items[i:i + 2]
+        ]
+        rows.append(row)
+    return {"inline_keyboard": rows}
+
+
+def manual_subtitle_keyboard(level):
+    return {
+        "inline_keyboard": [[
+            {"text": SUBTITLE_MODES["soft"], "callback_data": f"manual:{level}:soft"},
+            {"text": SUBTITLE_MODES["burned"], "callback_data": f"manual:{level}:burned"},
+        ]]
+    }
+
+
+def trigger_workflow(video_url, chat_id, scale, subtitles, subtitle_file_id=""):
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    inputs = {
+        "video_url": video_url,
+        "chat_id": str(chat_id),
+        "scale": scale,
+        "subtitles": subtitles,
+    }
+    if subtitle_file_id:
+        inputs["subtitle_file_id"] = subtitle_file_id
     payload = {
         "ref": BRANCH,
-        "inputs": {
-            "video_url": video_url,
-            "chat_id": str(chat_id),
-            "scale": scale,
-        },
+        "inputs": inputs,
     }
     try:
         r = requests.post(GH_API, headers=headers, json=payload, timeout=15)
@@ -124,22 +161,165 @@ def get_updates(offset=None):
         return {"result": []}
 
 
+def normalize_username(username):
+    if not username:
+        return None
+    return username.lstrip("@").lower()
+
+
+def handle_add(chat_id, argument, role="user"):
+    command = "/admin" if role == "admin" else "/add"
+    role_label = "Administrador" if role == "admin" else "Usuario"
+
+    if not argument:
+        send_message(chat_id, f"Uso: {command} @username o {command} <chat_id>")
+        return
+
+    def add_target(target_chat_id):
+        if role == "admin":
+            return db_manager.add_admin(target_chat_id)
+        return db_manager.add_user(target_chat_id)
+
+    def already_exists_message(target_label):
+        if role == "admin":
+            return f"⚠️ {target_label} ya es administrador."
+        return f"⚠️ {target_label} ya estaba autorizado."
+
+    if argument.startswith("@"):
+        username = normalize_username(argument)
+        request = db_manager.find_access_request(username)
+        if not request:
+            send_message(
+                chat_id,
+                f"❌ No hay ninguna solicitud para @{username}. "
+                "La persona debe iniciar el bot con /start primero."
+            )
+            return
+
+        target_chat_id = request[0]
+        added = add_target(target_chat_id)
+        db_manager.delete_access_request(target_chat_id)
+        if added:
+            send_message(chat_id, f"✅ {role_label} @{username} agregado correctamente (ID: {target_chat_id}).")
+            if role == "admin":
+                send_message(target_chat_id, "✅ Ahora tienes permisos de administrador. Ya puedes usar /add y /admin.")
+            else:
+                send_message(target_chat_id, "✅ Tu solicitud fue aprobada. Ya puedes enviarme enlaces de video.")
+        else:
+            send_message(chat_id, already_exists_message(f"El usuario @{username}"))
+        return
+
+    if re.fullmatch(r"-?\d+", argument):
+        target_chat_id = int(argument)
+        added = add_target(target_chat_id)
+        db_manager.delete_access_request(target_chat_id)
+        if added:
+            send_message(chat_id, f"✅ {role_label} {target_chat_id} agregado correctamente.")
+            if role == "admin":
+                send_message(target_chat_id, "✅ Ahora tienes permisos de administrador. Ya puedes usar /add y /admin.")
+            else:
+                send_message(target_chat_id, "✅ Tu solicitud fue aprobada. Ya puedes enviarme enlaces de video.")
+        else:
+            send_message(chat_id, already_exists_message(f"El usuario {target_chat_id}"))
+        return
+
+    send_message(chat_id, f"❌ Formato no válido. Uso: {command} @username o {command} <chat_id>")
+
+
+def handle_manual_subtitle(chat_id, document):
+    file_name = (document.get("file_name") or "").lower()
+    if not file_name.endswith(".srt"):
+        send_message(chat_id, "❌ El archivo debe ser un subtítulo .srt.")
+        return
+
+    file_size = document.get("file_size")
+    if file_size is not None and file_size > MAX_SUBTITLE_SIZE:
+        send_message(chat_id, "❌ El archivo .srt supera el límite de 20 MB de Telegram.")
+        return
+
+    info = pending.get(chat_id)
+    if not info:
+        send_message(chat_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
+        return
+
+    info["subtitle_file_id"] = document["file_id"]
+    info["subtitle_file_name"] = document.get("file_name", "subtitles.srt")
+    info["awaiting_subtitle"] = False
+    level = info.get("level")
+    if not level:
+        pending.pop(chat_id, None)
+        send_message(chat_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
+        return
+
+    edit_message(
+        chat_id,
+        info["message_id"],
+        "💬 ¿Cómo quieres el subtítulo manual?",
+        reply_markup=manual_subtitle_keyboard(level),
+    )
+
+
 def handle_message(msg):
     chat_id = msg["chat"]["id"]
     text = msg.get("text", "").strip()
+    from_user = msg.get("from", {})
+    username = normalize_username(from_user.get("username"))
+
+    parts = text.split(maxsplit=1)
+    command = parts[0].split("@", 1)[0].lower() if parts else ""
+    argument = parts[1].strip() if len(parts) > 1 else ""
 
     if not db_manager.verify_id(chat_id):
+        db_manager.record_access_request(chat_id, username)
+        if command in ("/start", "/id"):
+            if username:
+                add_hint = f"/add @{username} o /add {chat_id}"
+            else:
+                add_hint = f"/add {chat_id}"
+            send_message(
+                chat_id,
+                f"🔒 Tu solicitud de acceso fue registrada.\n\n"
+                f"🆔 Tu ID es: {chat_id}\n\n"
+                f"Pide a un administrador que te agregue con {add_hint}."
+            )
         return
 
-    if not text:
-        send_message(chat_id, "Mándame un enlace de video para comprimir.")
-        return
-
-    if text.startswith("/start"):
+    if command == "/start":
         send_message(
             chat_id,
             "👋 Bienvenido a Video Compress\n\n 🔗 Envíame un enlace directo de un video o de alguna red social, me encargo de descargarlo y comprimirlo.\n\n📲 Múltiples plataformas soportadas, ejemplo:\n -YouTube\n -TikTok\n -Instragram\n -Muchos más\n\n💛 Que disfrutes"
         )
+        return
+
+    if command == "/id":
+        send_message(chat_id, f"🆔 Tu ID es: {chat_id}")
+        return
+
+    if command in ("/add", "/admin"):
+        if not db_manager.verify_admin(chat_id):
+            send_message(chat_id, f"❌ Solo los administradores pueden usar {command}.")
+            return
+        role = "admin" if command == "/admin" else "user"
+        handle_add(chat_id, argument, role)
+        return
+
+    if msg.get("document") and pending.get(chat_id, {}).get("awaiting_subtitle"):
+        handle_manual_subtitle(chat_id, msg["document"])
+        return
+
+    if pending.get(chat_id, {}).get("awaiting_subtitle"):
+        match = URL_RE.search(text) if text else None
+        if match:
+            pending.pop(chat_id, None)
+        else:
+            send_message(
+                chat_id,
+                "📄 Envía el archivo .srt con los subtítulos o manda un enlace nuevo para cancelar.",
+            )
+            return
+
+    if not text:
+        send_message(chat_id, "Mándame un enlace de video para comprimir.")
         return
 
     match = URL_RE.search(text)
@@ -171,25 +351,103 @@ def handle_callback(cq):
 
     answer_callback(cq["id"])
 
-    if not data.startswith("level:"):
+    if data.startswith("level:"):
+        level = data.split(":", 1)[1]
+        if level not in SCALE_LEVELS:
+            edit_message(chat_id, message_id, "❌ Nivel de compresión no válido.")
+            return
+
+        info = pending.get(chat_id)
+        if not info:
+            edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
+            return
+
+        edit_message(
+            chat_id,
+            message_id,
+            "💬 Selecciona los subtítulos:",
+            reply_markup=subtitle_keyboard(level),
+        )
         return
 
-    level = data.split(":", 1)[1]
-    scale = SCALE_LEVELS.get(level)
+    if data.startswith("subs:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
 
-    if scale is None:
-        edit_message(chat_id, message_id, "❌ Nivel de compresión no válido.")
+        _, level, mode = parts
+        scale = SCALE_LEVELS.get(level)
+        if scale is None:
+            edit_message(chat_id, message_id, "❌ Nivel de compresión no válido.")
+            return
+
+        if mode not in SUBTITLE_MODES:
+            edit_message(chat_id, message_id, "❌ Opción de subtítulos no válida.")
+            return
+
+        if mode == "manual":
+            info = pending.get(chat_id)
+            if not info:
+                edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
+                return
+            info["level"] = level
+            info["awaiting_subtitle"] = True
+            info.pop("subtitle_file_id", None)
+            edit_message(chat_id, message_id, "📄 Envía el archivo .srt con los subtítulos.")
+            return
+
+        info = pending.pop(chat_id, None)
+        if not info:
+            edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
+            return
+
+        if trigger_workflow(info["video_url"], chat_id, scale, mode):
+            suffix = "" if mode == "none" else f" ({SUBTITLE_MODES[mode].lower()})"
+            edit_message(
+                chat_id,
+                message_id,
+                f"⏳ Procesando con nivel {level}{suffix}. Te aviso cuando esté listo.",
+            )
+        else:
+            edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
         return
 
-    info = pending.pop(chat_id, None)
-    if not info:
-        edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
-        return
+    if data.startswith("manual:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
 
-    if trigger_workflow(info["video_url"], chat_id, scale):
-        edit_message(chat_id, message_id, f"⏳ Procesando con nivel {level}. Te aviso cuando esté listo.")
-    else:
-        edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
+        _, level, mode = parts
+        scale = SCALE_LEVELS.get(level)
+        if scale is None:
+            edit_message(chat_id, message_id, "❌ Nivel de compresión no válido.")
+            return
+
+        if mode not in ("soft", "burned"):
+            edit_message(chat_id, message_id, "❌ Opción de subtítulos no válida.")
+            return
+
+        info = pending.get(chat_id)
+        if not info or info.get("awaiting_subtitle") or not info.get("subtitle_file_id"):
+            edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
+            return
+
+        pending.pop(chat_id, None)
+        if trigger_workflow(
+            info["video_url"],
+            chat_id,
+            scale,
+            mode,
+            info["subtitle_file_id"],
+        ):
+            suffix = f" ({SUBTITLE_MODES[mode].lower()}, manual)"
+            edit_message(
+                chat_id,
+                message_id,
+                f"⏳ Procesando con nivel {level}{suffix}. Te aviso cuando esté listo.",
+            )
+        else:
+            edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
 
 
 def main():
