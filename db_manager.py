@@ -97,7 +97,11 @@ class DatabaseManager:
             cursor.close()
 
     def add_user(self, chat_id: int, days: int, username=None):
-        if not isinstance(days, int) or days <= 0:
+        if (
+            not isinstance(days, int)
+            or isinstance(days, bool)
+            or not 0 < days <= 36500
+        ):
             raise ValueError("Invalid days")
         cursor = self.conn.cursor()
         try:
@@ -181,6 +185,12 @@ class DatabaseManager:
     def record_access_request(self, chat_id: int, username=None):
         cursor = self.conn.cursor()
         try:
+            if username:
+                cursor.execute(
+                    "UPDATE users SET username = NULL "
+                    "WHERE LOWER(username) = ? AND chat_id != ?",
+                    (username.lower(), chat_id),
+                )
             cursor.execute(
                 "INSERT OR REPLACE INTO access_requests (chat_id, username) VALUES (?, ?)",
                 (chat_id, username),

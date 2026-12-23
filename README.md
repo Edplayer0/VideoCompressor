@@ -107,10 +107,10 @@ BRANCH=master
 | `TELEGRAM_BOT_TOKEN` | ✅ | — | Bot token issued by BotFather. |
 | `GITHUB_TOKEN` | ✅ | — | Token allowed to dispatch workflows in the repository. |
 | `REPO` | ✅ | — | Repository in `owner/repo` format. |
-| `WORKFLOW_FILE` | ❌ | `compress-video.yml` | Workflow file name inside `.github/workflows/`. |
-| `BRANCH` | ❌ | `main` | Branch the workflow runs on (`ref`). |
+| `WORKFLOW_FILE` | ❌ | `compress.yml` | Workflow file name inside `.github/workflows/`. |
+| `BRANCH` | ❌ | `master` | Branch the workflow runs on (`ref`). |
 
-> ⚠️ **Important:** in this repository the workflow file is named `compress.yml` and the default branch is `master`. Since the code defaults are `compress-video.yml` and `main`, you must explicitly set `WORKFLOW_FILE=compress.yml` and `BRANCH=master` in `.env`; otherwise GitHub will reject the dispatch request.
+> ℹ️ **Note:** the defaults match this repository (`compress.yml` on `master`). Override them in `.env` if you use a fork with a different workflow filename or branch.
 
 ---
 
@@ -168,7 +168,7 @@ CREATE TABLE users (
 ```
 
 - Only active users (`expires_at > now`) and admins (`expires_at IS NULL`) can use the bot. Unauthorized or expired users receive a welcome message with the available plans and are recorded in `access_requests` so an admin can approve/renew them with `/add @username <days>`.
-- `db_manager.verify_id()` checks the admin role or a non-expired subscription on every message, so expired users are blocked immediately.
+- `db_manager.verify_id()` checks the admin role or a non-expired subscription on every message and inline-button callback, so expired users are blocked immediately.
 - `expires_at` is stored in UTC. Existing regular users with no expiry are migrated with 30 days when the columns are first added; admins never expire.
 - `expiry_notified` prevents sending the expiration notice more than once; it is reset when the user is renewed.
 - `username` stores the Telegram username for lookup/renewal (`/add @username <days>`); it is updated whenever the authorized user sends a message.
@@ -219,22 +219,25 @@ Defined in `.github/workflows/compress.yml` and triggered via `workflow_dispatch
    - After a successful compression, the progress message marks `✅ Descargando...` and `✅ Procesando...`.
 
    ```bash
-   ffmpeg -y -i input \
-     -map 0:v:0 -map 0:a \
-     -c:v libx264 -crf 32 -preset slow \
-     -vf "fps=24,scale=-2:<scale>" \
-     -c:a aac -ac 2 -b:a 32k \
-     output.mp4
+   ffmpeg -y -i input.mkv \
+     -map 0:v:0 -map 0:a? \
+     -c:a libopus \
+     -crf 32 -preset veryslow \
+     -vf "fps=20,scale=-2:<scale>" \
+     -b:a 32k \
+     output.mkv
    ```
 
    | Parameter | Value |
    | --- | --- |
-   | Video codec | H.264 (`libx264`) |
+   | Container | Matroska (`.mkv`) |
+   | Video codec | H.264 (FFmpeg default for MKV) |
    | Quality | `CRF 32` |
-   | Preset | `slow` |
-   | FPS | 24 |
+   | Preset | `veryslow` |
+   | FPS | 20 |
    | Resolution | Height = chosen scale, width computed automatically (`-2`, multiple of 2) |
-   | Audio | AAC stereo, 32 kbps |
+   | Audio | Opus, 32 kbps |
+   | Subtitles | SRT tracks (`soft`) or burned into video (`burned`) |
 
 6. **Upload to EasySend** (`POST https://easysend.co/api/v1/upload`) and extract `share_link` from the response.
 7. **Update Telegram progress** after download, compression, and upload (`✅` for completed stages, `⏳` for pending ones). If any step fails, the failed stage is marked `❌`.
@@ -275,11 +278,11 @@ The job has a 90-minute timeout.
 
 | Symptom | Likely cause / fix |
 | --- | --- |
-| Bot does not reply at all | The `chat_id` is not in `users.db`. Add it with the insert statement above. |
+| Bot does not reply at all | Check `TELEGRAM_BOT_TOKEN`, the bot console errors, and that `python main.py` is running. Unauthorized users should still receive the plans message. |
 | `❌ No pude iniciar la compresión` | Wrong `REPO`, `WORKFLOW_FILE`, `BRANCH`, or `GITHUB_TOKEN`. Check the console: it prints `[workflow] status=… body=…`. |
 | `⚠️ Sesión expirada` | The bot restarted or another URL was sent before choosing a scale. Send the link again. |
 | Workflow download fails | Private or age-restricted links: check the `YOUTUBE_COOKIES` secret. |
-| `EasySend no devolvió una URL válida` | Service outage, changed response format, or file too large. Check the `Response: …` log line. |
+| `❌ EasySend did not return a valid URL` | Service outage, changed response format, or file too large. Check the `Response: …` log line. |
 | Workflow not listed | The file must live in `.github/workflows/` on the branch set by `BRANCH`. |
 
 ---

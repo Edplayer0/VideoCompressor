@@ -48,18 +48,21 @@ jobs:
         uses: AnimMouse/setup-yt-dlp@v3
 
       - name: Write YouTube cookies
-        run: echo "${{ secrets.YOUTUBE_COOKIES }}" > cookies.txt
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+        run: printf '%s' "$YOUTUBE_COOKIES" > cookies.txt
 
       - name: Download video
         id: download
         env:
+          VIDEO_URL: ${{ github.event.inputs.video_url }}
+          SUBTITLES_MODE: ${{ github.event.inputs.subtitles }}
           MANUAL_SUB_FILE_ID: ${{ github.event.inputs.subtitle_file_id }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: |
           set -e
-          URL="${{ github.event.inputs.video_url }}"
-          SUBTITLES="${{ github.event.inputs.subtitles }}"
-          SUBTITLES="${SUBTITLES:-none}"
+          URL="$VIDEO_URL"
+          SUBTITLES="${SUBTITLES_MODE:-none}"
           MANUAL_SUB_FILE_ID="${MANUAL_SUB_FILE_ID:-}"
 
           if [[ "$URL" =~ \.(mp4|mkv|webm|mov|avi|m4v)(\?.*)?$ ]]; then
@@ -135,12 +138,13 @@ jobs:
 
       - name: Compress with FFmpeg
         id: compress
+        env:
+          MEDIA: ${{ steps.download.outputs.input_file }}
+          SCALE: ${{ github.event.inputs.scale }}
+          SUBTITLES_MODE: ${{ github.event.inputs.subtitles }}
         run: |
           set -e
-          MEDIA="${{ steps.download.outputs.input_file }}"
-          SCALE="${{ github.event.inputs.scale }}"
-          MODE="${{ github.event.inputs.subtitles }}"
-          MODE="${MODE:-none}"
+          MODE="${SUBTITLES_MODE:-none}"
           OUTPUT="output.mkv"
           SUBS_STATUS="none"
 
@@ -329,15 +333,20 @@ jobs:
 
       - name: Notify Telegram (success)
         if: success()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ github.event.inputs.chat_id }}
+          UPLOAD_LINK: ${{ steps.upload.outputs.link }}
+          SUBTITLES_STATUS: ${{ steps.compress.outputs.subtitles_status }}
         run: |
-          TEXT="✅ Video comprimido con éxito: ${{ steps.upload.outputs.link }}.mkv"
-          if [[ "${{ steps.compress.outputs.subtitles_status }}" == "missing" ]]; then
+          TEXT="✅ Video comprimido con éxito: ${UPLOAD_LINK}.mkv"
+          if [[ "${SUBTITLES_STATUS:-}" == "missing" ]]; then
             TEXT="$TEXT"$'\n\n⚠️ No se encontraron subtítulos; se comprimió sin ellos.'
           fi
           curl -s -X POST \
-            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-            --data-urlencode "chat_id=${{ github.event.inputs.chat_id }}" \
-            --data-urlencode "text=$TEXT"
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${TEXT}"
 
       - name: Update Telegram progress (failed)
         if: failure()
@@ -371,10 +380,13 @@ jobs:
 
       - name: Notify Telegram (failure)
         if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ github.event.inputs.chat_id }}
         run: |
           curl -s -X POST \
-            "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
-            --data-urlencode "chat_id=${{ github.event.inputs.chat_id }}" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=❌ Fallo durante la compresión."
 
       - name: Cleanup cookies

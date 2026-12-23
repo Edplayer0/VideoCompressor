@@ -12,8 +12,8 @@ load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 REPO = os.getenv("REPO")
-WORKFLOW_FILE = os.getenv("WORKFLOW_FILE", "compress-video.yml")
-BRANCH = os.getenv("BRANCH", "main")
+WORKFLOW_FILE = os.getenv("WORKFLOW_FILE", "compress.yml")
+BRANCH = os.getenv("BRANCH", "master")
 
 TG_API = f"https://api.telegram.org/bot{TOKEN}"
 GH_API = f"https://api.github.com/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
@@ -101,10 +101,12 @@ def edit_message(chat_id, message_id, text, reply_markup=None):
         print(f"[edit_message] {e}")
 
 
-def answer_callback(callback_id, text=None):
+def answer_callback(callback_id, text=None, show_alert=False):
     payload = {"callback_query_id": callback_id}
     if text:
         payload["text"] = text
+    if show_alert:
+        payload["show_alert"] = True
     try:
         requests.post(f"{TG_API}/answerCallbackQuery", json=payload, timeout=10)
     except Exception as e:
@@ -223,8 +225,11 @@ def handle_add(chat_id, argument, role="user"):
             send_message(chat_id, usage)
             return
         target_ref, days_arg = parts
-        if not re.fullmatch(r"\d+", days_arg) or int(days_arg) <= 0:
-            send_message(chat_id, "❌ Los días deben ser un número entero positivo.")
+        if not re.fullmatch(r"\d+", days_arg) or not 0 < int(days_arg) <= 36500:
+            send_message(
+                chat_id,
+                "❌ Los días deben ser un número entero positivo (máximo 36500).",
+            )
             return
         days = int(days_arg)
 
@@ -464,6 +469,16 @@ def handle_callback(cq):
     chat_id = cq["message"]["chat"]["id"]
     message_id = cq["message"]["message_id"]
     data = cq.get("data", "")
+
+    if not db_manager.verify_id(chat_id):
+        username = normalize_username(cq.get("from", {}).get("username"))
+        db_manager.record_access_request(chat_id, username)
+        answer_callback(
+            cq["id"],
+            "❌ Tu plan ha vencido. Usa /planes para renovar.",
+            show_alert=True,
+        )
+        return
 
     answer_callback(cq["id"])
 
