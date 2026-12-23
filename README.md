@@ -12,7 +12,7 @@ The compression does not run on the bot host: the bot is just the interface and 
 - 🎚️ Compression level chosen from an inline keyboard: **ULTRA (144p), HIGH (240p), MEDIUM (360p), LOW (480p)**.
 - 💬 Optional subtitle choice after the level: **Sin subtítulos**, **Soft** (MKV subtitle tracks; Spanish + English), **Incrustados** (burned in; Spanish preferred, English fallback) or **Manual (.srt)** (send a `.srt` file from Telegram and choose soft or burned). If no subtitles are found, compression continues without them and the user is notified.
 - 🔐 Access control through a SQLite allow-list (`users.db`).
-- 👥 Admin-only `/add` and `/admin` commands to authorize users by `@username` (after they start the bot) or by numeric `chat_id`. `/admin` grants the admin role directly (promoting existing users if needed).
+- 👥 Admin-only `/add` and `/admin` commands to authorize users by `@username` (after they start the bot) or by numeric `chat_id`. `/add @username <days>` / `/add <chat_id> <days>` sets or extends a subscription; `/admin` grants a permanent admin role. Expired users are blocked automatically and notified, and the bot checks for expired plans every 2 hours.
 - ✏️ Admins can edit the plan message with `/editarplanes` (interactive or inline) and restore the default with `/resetplanes`; the message is stored in the `settings` table.
 - ☁️ Compression runs on GitHub Actions (no CPU load on the bot host).
 - 📦 Result is uploaded to [EasySend](https://easysend.co) and the final link is sent back to Telegram.
@@ -124,7 +124,7 @@ BRANCH=master
    The console prints `🤖 Bot started. Waiting for messages...`
 
 2. In Telegram, send `/start` to the bot to see the welcome message.
-3. An administrator can authorize users with `/add @username` (the user must have written to the bot first) or `/add <chat_id>`. Use `/admin @username` or `/admin <chat_id>` to grant the admin role directly. Authorized users can use `/id` to get their own chat ID, and anyone can use `/planes` to see the available plans. Admins can edit the plans with `/editarplanes <texto>` or `/editarplanes` (interactive) and restore the default with `/resetplanes`.
+3. An administrator can authorize users with `/add @username <days>` (the user must have written to the bot first), `/add <chat_id> <days>`, or renew/extend an existing user. Use `/admin @username` or `/admin <chat_id>` to grant a permanent admin role. Authorized users can use `/id` to get their own chat ID, and anyone can use `/planes` to see the available plans. Admins can edit the plans with `/editarplanes <texto>` or `/editarplanes` (interactive) and restore the default with `/resetplanes`.
 4. Send a link, for example:
 
    ```text
@@ -150,34 +150,43 @@ Stop the bot with `Ctrl+C`. The database connection is closed in the `finally` b
 
 ```sql
 CREATE TABLE users (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER NOT NULL UNIQUE,
-    role    TEXT NOT NULL CHECK (role IN ('admin', 'user')) DEFAULT 'user',
-    date    TEXT NOT NULL DEFAULT (datetime('now'))
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id         INTEGER NOT NULL UNIQUE,
+    role            TEXT NOT NULL CHECK (role IN ('admin', 'user')) DEFAULT 'user',
+    date            TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at      TEXT,
+    expiry_notified INTEGER NOT NULL DEFAULT 0,
+    username        TEXT
 );
 ```
 
-- Only registered `chat_id`s can use the bot. Unauthorized users receive a welcome message with the available plans (250 per week, 600 per month) and are recorded in `access_requests` so an admin can approve them with `/add @username`.
-- `db_manager.verify_admin()` checks the `admin` role (available for future administrative features).
-- `access_requests` stores unauthorized users who contacted the bot (`chat_id`, `username`, `date`) so an admin can approve them with `/add @username`; the request is deleted once the user is added.
+- Only active users (`expires_at > now`) and admins (`expires_at IS NULL`) can use the bot. Unauthorized or expired users receive a welcome message with the available plans and are recorded in `access_requests` so an admin can approve/renew them with `/add @username <days>`.
+- `db_manager.verify_id()` checks the admin role or a non-expired subscription on every message, so expired users are blocked immediately.
+- `expires_at` is stored in UTC. Existing regular users with no expiry are migrated with 30 days when the columns are first added; admins never expire.
+- `expiry_notified` prevents sending the expiration notice more than once; it is reset when the user is renewed.
+- `username` stores the Telegram username for lookup/renewal (`/add @username <days>`); it is updated whenever the authorized user sends a message.
+- `db_manager.verify_admin()` checks the `admin` role.
+- Every 2 hours (and on startup), `check_expired_users()` finds expired unnotified users, sends them `⏰ Tu plan ha vencido...`, and marks them as notified.
+- `access_requests` stores unauthorized users who contacted the bot (`chat_id`, `username`, `date`) so an admin can approve them; the request is deleted once the user is added.
 - `settings` stores editable key/value settings such as `plans_message` (the message shown by `/planes` and to unauthorized users). When it is not set, the default plan message from `main.py` is used.
 
 To authorize a user:
 
 ```bash
-sqlite3 users.db "INSERT INTO users (chat_id, role) VALUES (123456789, 'user');"
+sqlite3 users.db "INSERT INTO users (chat_id, role, expires_at) VALUES (123456789, 'user', datetime('now', '+30 days'));"
 ```
 
 Or, from Telegram as an admin:
 
 ```text
-/add @username
-/add 123456789
+/add @username 7
+/add @username 30
+/add 123456789 30
 /admin @username
 /admin 123456789
 ```
 
-`/admin` adds the user with the `admin` role, or promotes an existing user to `admin`; it can only be used by current admins.
+`/add` extends the expiration from the current expiry if the user is still active, or from now if expired. `/admin` adds the user as a permanent admin or promotes an existing user; it can only be used by current admins.
 
 > 💡 To get your `chat_id` you can use a bot such as [@userinfobot](https://t.me/userinfobot).
 

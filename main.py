@@ -185,61 +185,107 @@ def normalize_username(username):
 
 def handle_add(chat_id, argument, role="user"):
     command = "/admin" if role == "admin" else "/add"
-    role_label = "Administrador" if role == "admin" else "Usuario"
+    if role == "admin":
+        usage = f"Uso: {command} @username o {command} <chat_id>"
+    else:
+        usage = f"Uso: {command} @username <días> o {command} <chat_id> <días>"
 
     if not argument:
-        send_message(chat_id, f"Uso: {command} @username o {command} <chat_id>")
+        send_message(chat_id, usage)
         return
 
-    def add_target(target_chat_id):
-        if role == "admin":
-            return db_manager.add_admin(target_chat_id)
-        return db_manager.add_user(target_chat_id)
+    parts = argument.split()
+    days = None
+    if role == "admin":
+        if len(parts) != 1:
+            send_message(chat_id, usage)
+            return
+        target_ref = parts[0]
+    else:
+        if len(parts) != 2:
+            send_message(chat_id, usage)
+            return
+        target_ref, days_arg = parts
+        if not re.fullmatch(r"\d+", days_arg) or int(days_arg) <= 0:
+            send_message(chat_id, "❌ Los días deben ser un número entero positivo.")
+            return
+        days = int(days_arg)
 
-    def already_exists_message(target_label):
-        if role == "admin":
-            return f"⚠️ {target_label} ya es administrador."
-        return f"⚠️ {target_label} ya estaba autorizado."
+    username = None
+    target_chat_id = None
 
-    if argument.startswith("@"):
-        username = normalize_username(argument)
-        request = db_manager.find_access_request(username)
-        if not request:
+    if target_ref.startswith("@"):
+        username = normalize_username(target_ref)
+        if not username:
+            send_message(chat_id, f"❌ Formato no válido. {usage}")
+            return
+        existing = db_manager.find_user_by_username(username)
+        if existing is not None:
+            target_chat_id = existing[0]
+        else:
+            request = db_manager.find_access_request(username)
+            if not request:
+                send_message(
+                    chat_id,
+                    f"❌ No hay ninguna solicitud para @{username}. "
+                    "La persona debe iniciar el bot con /start primero."
+                )
+                return
+            target_chat_id = request[0]
+    elif re.fullmatch(r"-?\d+", target_ref):
+        target_chat_id = int(target_ref)
+    else:
+        send_message(chat_id, f"❌ Formato no válido. {usage}")
+        return
+
+    label = f"@{username}" if username else str(target_chat_id)
+
+    if role == "admin":
+        added = db_manager.add_admin(target_chat_id, username)
+        db_manager.delete_access_request(target_chat_id)
+        if added:
             send_message(
                 chat_id,
-                f"❌ No hay ninguna solicitud para @{username}. "
-                "La persona debe iniciar el bot con /start primero."
+                f"✅ Administrador {label} agregado correctamente (ID: {target_chat_id}).",
             )
-            return
-
-        target_chat_id = request[0]
-        added = add_target(target_chat_id)
-        db_manager.delete_access_request(target_chat_id)
-        if added:
-            send_message(chat_id, f"✅ {role_label} @{username} agregado correctamente (ID: {target_chat_id}).")
-            if role == "admin":
-                send_message(target_chat_id, "✅ Ahora tienes permisos de administrador. Ya puedes usar /add y /admin.")
-            else:
-                send_message(target_chat_id, "✅ Tu solicitud fue aprobada. Ya puedes enviarme enlaces de video.")
+            send_message(
+                target_chat_id,
+                "✅ Ahora tienes permisos de administrador permanentes. Ya puedes usar /add y /admin.",
+            )
         else:
-            send_message(chat_id, already_exists_message(f"El usuario @{username}"))
+            send_message(chat_id, f"⚠️ El usuario {label} ya es administrador.")
         return
 
-    if re.fullmatch(r"-?\d+", argument):
-        target_chat_id = int(argument)
-        added = add_target(target_chat_id)
-        db_manager.delete_access_request(target_chat_id)
-        if added:
-            send_message(chat_id, f"✅ {role_label} {target_chat_id} agregado correctamente.")
-            if role == "admin":
-                send_message(target_chat_id, "✅ Ahora tienes permisos de administrador. Ya puedes usar /add y /admin.")
-            else:
-                send_message(target_chat_id, "✅ Tu solicitud fue aprobada. Ya puedes enviarme enlaces de video.")
-        else:
-            send_message(chat_id, already_exists_message(f"El usuario {target_chat_id}"))
+    status, expires_at = db_manager.add_user(target_chat_id, days, username)
+    db_manager.delete_access_request(target_chat_id)
+    if status == "admin":
+        send_message(chat_id, f"⚠️ El usuario {label} ya es administrador (no vence).")
         return
 
-    send_message(chat_id, f"❌ Formato no válido. Uso: {command} @username o {command} <chat_id>")
+    expires_label = f"{expires_at} UTC"
+    if status == "added":
+        send_message(
+            chat_id,
+            f"✅ Usuario {label} agregado correctamente "
+            f"(ID: {target_chat_id}, vence: {expires_label}).",
+        )
+        send_message(
+            target_chat_id,
+            f"✅ Tu solicitud fue aprobada. Tienes acceso por {days} días. "
+            f"Vence: {expires_label}.",
+        )
+    elif status == "extended":
+        send_message(chat_id, f"✅ Usuario {label} renovado por {days} días (vence: {expires_label}).")
+        send_message(
+            target_chat_id,
+            f"✅ Tu acceso fue renovado por {days} días. Vence: {expires_label}.",
+        )
+    else:
+        send_message(chat_id, f"✅ Usuario {label} reactivado por {days} días (vence: {expires_label}).")
+        send_message(
+            target_chat_id,
+            f"✅ Tu acceso fue reactivado por {days} días. Vence: {expires_label}.",
+        )
 
 
 def handle_manual_subtitle(chat_id, document):
@@ -289,6 +335,9 @@ def handle_message(msg):
         db_manager.record_access_request(chat_id, username)
         send_message(chat_id, get_plans_message())
         return
+
+    if username:
+        db_manager.update_username(chat_id, username)
 
     if chat_id in pending_plan_edits:
         if command == "/cancelar":
@@ -500,11 +549,28 @@ def handle_callback(cq):
             edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
 
 
+def check_expired_users():
+    for chat_id in db_manager.get_expired_users_to_notify():
+        send_message(
+            chat_id,
+            "⏰ Tu plan ha vencido. Usa /planes para ver los planes disponibles y renovar.",
+        )
+        db_manager.mark_expiry_notified(chat_id)
+
+
 def main():
     print("🤖 Bot started. Waiting for messages...")
     offset = None
+    next_expiry_check = 0
     try:
         while True:
+            if time.time() >= next_expiry_check:
+                try:
+                    check_expired_users()
+                except Exception as e:
+                    print(f"[check_expired_users] {e}")
+                next_expiry_check = time.time() + 2 * 60 * 60
+
             updates = get_updates(offset)
             for update in updates.get("result", []):
                 offset = update["update_id"] + 1
