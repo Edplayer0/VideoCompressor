@@ -20,7 +20,12 @@ GH_API = f"https://api.github.com/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}
 
 URL_RE = re.compile(r'https?://\S+')
 
-SCALES = ["1080", "720", "480", "360", "240", "144"]
+SCALE_LEVELS = {
+    "ULTRA": "144",
+    "HIGH": "240",
+    "MEDIUM": "360",
+    "LOW": "480",
+}
 
 pending = {}  # {chat_id: {"video_url": str, "message_id": int}}
 
@@ -72,10 +77,11 @@ def answer_callback(callback_id, text=None):
 
 def scale_keyboard():
     rows = []
-    for i in range(0, len(SCALES), 3):
+    levels = list(SCALE_LEVELS)
+    for i in range(0, len(levels), 2):
         row = [
-            {"text": f"🎬 {s}p", "callback_data": f"scale:{s}"}
-            for s in SCALES[i:i + 3]
+            {"text": f"🎬 {level}", "callback_data": f"level:{level}"}
+            for level in levels[i:i + 2]
         ]
         rows.append(row)
     return {"inline_keyboard": rows}
@@ -145,7 +151,7 @@ def handle_message(msg):
 
     message_id = send_message_with_keyboard(
         chat_id,
-        "🗜️ Selecciona la escala de salida:",
+        "🗜️ Selecciona el nivel de compresión:",
         scale_keyboard()
     )
 
@@ -165,13 +171,14 @@ def handle_callback(cq):
 
     answer_callback(cq["id"])
 
-    if not data.startswith("scale:"):
+    if not data.startswith("level:"):
         return
 
-    scale = data.split(":", 1)[1]
+    level = data.split(":", 1)[1]
+    scale = SCALE_LEVELS.get(level)
 
-    if scale not in SCALES:
-        edit_message(chat_id, message_id, "❌ Escala no válida.")
+    if scale is None:
+        edit_message(chat_id, message_id, "❌ Nivel de compresión no válido.")
         return
 
     info = pending.pop(chat_id, None)
@@ -180,7 +187,7 @@ def handle_callback(cq):
         return
 
     if trigger_workflow(info["video_url"], chat_id, scale):
-        edit_message(chat_id, message_id, f"⏳ Procesando en {scale}p. Te aviso cuando esté listo.")
+        edit_message(chat_id, message_id, f"⏳ Procesando con nivel {level}. Te aviso cuando esté listo.")
     else:
         edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
 

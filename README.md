@@ -9,7 +9,7 @@ The compression does not run on the bot host: the bot is just the interface and 
 ## ✨ Features
 
 - 🖇️ Accepts direct video file links (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`) and links from any platform supported by `yt-dlp` (YouTube, TikTok, Instagram, and many more).
-- 🎚️ Output resolution chosen from an inline keyboard: **1080p, 720p, 480p, 360p, 240p, 144p**.
+- 🎚️ Compression level chosen from an inline keyboard: **ULTRA (144p), HIGH (240p), MEDIUM (360p), LOW (480p)**.
 - 🔐 Access control through a SQLite allow-list (`users.db`).
 - ☁️ Compression runs on GitHub Actions (no CPU load on the bot host).
 - 📦 Result is uploaded to [EasySend](https://easysend.co) and the final link is sent back to Telegram.
@@ -24,7 +24,7 @@ User (Telegram)
         │  1. sends a URL
         ▼
    main.py  ──────────────►  api.telegram.org  (sendMessage / editMessageText)
-        │  2. user picks a scale (callback "scale:720")
+        │  2. user picks a compression level (callback "level:MEDIUM")
         │
         │  3. POST /actions/workflows/<workflow>/dispatches
         ▼
@@ -125,8 +125,8 @@ BRANCH=master
    https://www.youtube.com/watch?v=xxxxxxxxxxx
    ```
 
-4. Pick the output scale from the inline buttons (`🎬 1080p`, `🎬 720p`, …).
-5. The bot replies `⏳ Procesando en <scale>p. Te aviso cuando esté listo.`
+4. Pick the compression level from the inline buttons (`🎬 ULTRA`, `🎬 HIGH`, …).
+5. The bot replies `⏳ Procesando con nivel <level>. Te aviso cuando esté listo.`
 6. When the workflow finishes you receive the download link (`✅ Video comprimido con éxito: …`) or a failure notice (`❌ Fallo durante la compresión.`).
 
 Stop the bot with `Ctrl+C`. The database connection is closed in the `finally` block.
