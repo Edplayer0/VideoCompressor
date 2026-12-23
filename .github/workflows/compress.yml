@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "URL del video a comprimir"
+        description: "Video URL to compress"
         required: true
         type: string
       chat_id:
-        description: "Chat ID de Telegram donde responder"
+        description: "Telegram chat ID to reply to"
         required: true
         type: string
       scale:
-        description: "Escala de salida (altura en píxeles)"
+        description: "Output scale (height in pixels)"
         required: true
         type: string
 
@@ -38,10 +38,10 @@ jobs:
           URL="${{ github.event.inputs.video_url }}"
 
           if [[ "$URL" =~ \.(mp4|mkv|webm|mov|avi|m4v)(\?.*)?$ ]]; then
-            echo "🔗 Enlace directo detectado, descargando con curl..."
+            echo "🔗 Direct link detected, downloading with curl..."
             curl -L --fail -o input.mp4 "$URL"
           else
-            echo "🎬 Enlace de plataforma detectado, descargando con yt-dlp..."
+            echo "🎬 Platform link detected, downloading with yt-dlp..."
             yt-dlp \
               --no-playlist \
               --cookies cookies.txt \
@@ -53,7 +53,7 @@ jobs:
 
           INPUT=$(ls input.* | head -1)
           echo "input_file=$INPUT" >> $GITHUB_OUTPUT
-          echo "Archivo descargado: $INPUT"
+          echo "Downloaded file: $INPUT"
           ls -lh "$INPUT"
 
       - name: Compress with FFmpeg
@@ -76,27 +76,27 @@ jobs:
           set -e
 
           if [ ! -s output.mkv ]; then
-            echo "❌ output.mkv no existe o está vacío"
+            echo "❌ output.mkv does not exist or is empty"
             exit 1
           fi
 
-          echo "📦 Tamaño: $(du -h output.mkv | cut -f1)"
+          echo "📦 Size: $(du -h output.mkv | cut -f1)"
 
           RESPONSE=$(curl -s --http1.1 --retry 3 --retry-all-errors --retry-delay 5 \
             --max-time 600 -X POST \
             -F "files[]=@output.mkv" \
             https://easysend.co/api/v1/upload)
 
-          echo "Respuesta: $RESPONSE"
+          echo "Response: $RESPONSE"
 
           LINK=$(echo "$RESPONSE" | sed -n 's/.*"share_link":"\([^"]*\)".*/\1/p' | sed 's/\\\//\//g')
 
           if [[ ! "$LINK" =~ ^https?:// ]]; then
-            echo "❌ EasySend no devolvió una URL válida: $LINK"
+            echo "❌ EasySend did not return a valid URL: $LINK"
             exit 1
           fi
 
-          echo "✅ Enlace generado: $LINK"
+          echo "✅ Link generated: $LINK"
           echo "link=$LINK" >> $GITHUB_OUTPUT
 
       - name: Notify Telegram (success)

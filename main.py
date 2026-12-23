@@ -20,9 +20,9 @@ GH_API = f"https://api.github.com/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}
 
 URL_RE = re.compile(r'https?://\S+')
 
-ESCALAS = ["1080", "720", "480", "360", "240", "144"]
+SCALES = ["1080", "720", "480", "360", "240", "144"]
 
-pendientes = {}  # {chat_id: {"video_url": str, "message_id": int}}
+pending = {}  # {chat_id: {"video_url": str, "message_id": int}}
 
 
 def send_message(chat_id, text):
@@ -70,15 +70,15 @@ def answer_callback(callback_id, text=None):
         print(f"[answer_callback] {e}")
 
 
-def teclado_escalas():
-    filas = []
-    for i in range(0, len(ESCALAS), 3):
-        fila = [
-            {"text": f"🎬 {e}p", "callback_data": f"scale:{e}"}
-            for e in ESCALAS[i:i + 3]
+def scale_keyboard():
+    rows = []
+    for i in range(0, len(SCALES), 3):
+        row = [
+            {"text": f"🎬 {s}p", "callback_data": f"scale:{s}"}
+            for s in SCALES[i:i + 3]
         ]
-        filas.append(fila)
-    return {"inline_keyboard": filas}
+        rows.append(row)
+    return {"inline_keyboard": rows}
 
 
 def trigger_workflow(video_url, chat_id, scale):
@@ -146,11 +146,11 @@ def handle_message(msg):
     message_id = send_message_with_keyboard(
         chat_id,
         "🗜️ Selecciona la escala de salida:",
-        teclado_escalas()
+        scale_keyboard()
     )
 
     if message_id:
-        pendientes[chat_id] = {
+        pending[chat_id] = {
             "video_url": video_url,
             "message_id": message_id,
         }
@@ -168,25 +168,25 @@ def handle_callback(cq):
     if not data.startswith("scale:"):
         return
 
-    escala = data.split(":", 1)[1]
+    scale = data.split(":", 1)[1]
 
-    if escala not in ESCALAS:
+    if scale not in SCALES:
         edit_message(chat_id, message_id, "❌ Escala no válida.")
         return
 
-    info = pendientes.pop(chat_id, None)
+    info = pending.pop(chat_id, None)
     if not info:
         edit_message(chat_id, message_id, "⚠️ Sesión expirada. Manda el enlace otra vez.")
         return
 
-    if trigger_workflow(info["video_url"], chat_id, escala):
-        edit_message(chat_id, message_id, f"⏳ Procesando en {escala}p. Te aviso cuando esté listo.")
+    if trigger_workflow(info["video_url"], chat_id, scale):
+        edit_message(chat_id, message_id, f"⏳ Procesando en {scale}p. Te aviso cuando esté listo.")
     else:
         edit_message(chat_id, message_id, "❌ No pude iniciar la compresión. Inténtalo más tarde.")
 
 
 def main():
-    print("🤖 Bot iniciado. Esperando mensajes...")
+    print("🤖 Bot started. Waiting for messages...")
     offset = None
     try:
         while True:

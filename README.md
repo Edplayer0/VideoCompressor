@@ -116,7 +116,7 @@ BRANCH=master
    python main.py
    ```
 
-   The console prints `🤖 Bot iniciado. Esperando mensajes...`
+   The console prints `🤖 Bot started. Waiting for messages...`
 
 2. In Telegram, send `/start` to the bot to see the welcome message.
 3. Send a link, for example:
@@ -209,7 +209,7 @@ The job has a 90-minute timeout.
 ## 🧠 How it works (notes)
 
 - **Polling, not webhooks:** the bot calls `getUpdates` with `timeout=30` and sleeps 2 s between iterations; no domain or public port is needed.
-- **In-memory state:** pending selections live in the `pendientes` dict (`chat_id → {video_url, message_id}`). If the bot restarts between the link and the scale choice, the session is lost and the user sees `⚠️ Sesión expirada`. Also, a new URL from the same chat overwrites the previous one.
+- **In-memory state:** pending selections live in the `pending` dict (`chat_id → {video_url, message_id}`). If the bot restarts between the link and the scale choice, the session is lost and the user sees `⚠️ Sesión expirada`. Also, a new URL from the same chat overwrites the previous one.
 - **One compression per request:** each valid callback consumes the pending entry and dispatches an independent workflow run.
 - **Telegram limits:** the result is delivered as a link (not a file), which avoids the 50 MB bot upload limit.
 
@@ -233,7 +233,7 @@ The job has a 90-minute timeout.
 | `❌ No pude iniciar la compresión` | Wrong `REPO`, `WORKFLOW_FILE`, `BRANCH`, or `GITHUB_TOKEN`. Check the console: it prints `[workflow] status=… body=…`. |
 | `⚠️ Sesión expirada` | The bot restarted or another URL was sent before choosing a scale. Send the link again. |
 | Workflow download fails | Private or age-restricted links: check the `YOUTUBE_COOKIES` secret. |
-| `EasySend no devolvió una URL válida` | Service outage, changed response format, or file too large. Check the `Respuesta: …` log line. |
+| `EasySend no devolvió una URL válida` | Service outage, changed response format, or file too large. Check the `Response: …` log line. |
 | Workflow not listed | The file must live in `.github/workflows/` on the branch set by `BRANCH`. |
 
 ---
